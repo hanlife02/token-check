@@ -173,7 +173,7 @@ Refresh the snapshot first, then update the dashboard:
 tkc obsidian --fetch
 ```
 
-The generated dashboard is one Markdown file with five DataviewJS sections: Summary, Recent Days, Top Models, Top Projects, and Top Tools. Summary uses one primary total-token metric plus a compact supporting grid. Recent Days retains the 365-day usage heatmap. The three Top sections render pie charts, show categories with at least 5% share separately, combine smaller categories into `Other`, and reveal the slice label, value, and percentage on hover. The dashboard reads the snapshot with a vault-relative path when possible, usually `data/tokencheck.json`, adapts to Obsidian light and dark themes, and allows the annual heatmap to scroll horizontally in narrow panes.
+The generated dashboard is one Markdown file with five DataviewJS sections: Summary, Recent Days, Top Models, Top Projects, and Top Tools. Summary features a hero card with total tokens, cache hit rate, date span, and a stacked token-composition bar, followed by a compact KPI grid and a per-agent proportional breakdown. Recent Days combines the 365-day usage heatmap (with active days, peak day, and best streak badges) with a 14-day daily bar trend. The three Top sections render interactive donut charts with center readouts and cross-highlighted bar legends, grouping categories below 5% into `Other`. The dashboard reads the snapshot with a vault-relative path when possible, usually `data/tokencheck.json`, adapts to Obsidian light and dark themes, and allows the annual heatmap to scroll horizontally in narrow panes.
 
 `tkc obsidian` overwrites the configured dashboard file. It does not delete adjacent section notes created by older versions because users may have edited them.
 

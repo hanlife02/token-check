@@ -2762,10 +2762,13 @@ mod tests {
             assert!(markdown.contains(heading));
         }
         assert_eq!(markdown.matches("```dataviewjs").count(), 5);
+        assert!(markdown.contains("TOTAL TOKENS CONSUMED"));
+        assert!(markdown.contains("BY AGENT"));
+        assert!(markdown.contains("LAST 14 DAYS"));
         assert!(markdown.contains("const rangeStart = addDays(today, -364);"));
         assert_eq!(markdown.matches("const minimumShare = 0.05;").count(), 3);
         assert_eq!(markdown.matches("function groupSmallSlices").count(), 3);
-        assert_eq!(markdown.matches("function renderPieChart").count(), 3);
+        assert_eq!(markdown.matches("function renderDonutChart").count(), 3);
         assert_eq!(markdown.matches("value / total >= minimumShare").count(), 3);
         assert_eq!(markdown.matches("function showSliceDetails").count(), 3);
         assert_eq!(
