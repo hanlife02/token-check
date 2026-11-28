@@ -914,7 +914,7 @@ try {
 
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
-const minimumShare = 0.05;
+const maxVisibleRows = 8;
 
 function tokenTotal(usage = {}) {
   return usage.total || ((usage.input ?? 0) + (usage.cached_input ?? 0) + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0));
@@ -937,6 +937,8 @@ function modelKey(item = {}) {
 function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
+
+const exactNumber = new Intl.NumberFormat("en-US");
 
 function appendElement(parent, tag, text = "", options = {}) {
   const element = document.createElement(tag);
@@ -963,263 +965,313 @@ function percentage(value, total) {
   return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
 }
 
-function groupSmallSlices(items, total) {
-  const slices = [];
-  let otherValue = 0;
-  let otherCount = 0;
-  for (const [label, value] of items) {
-    if (total > 0 && value / total >= minimumShare) {
-      slices.push([label, value]);
-    } else {
-      otherValue += value;
-      otherCount += 1;
-    }
-  }
-  if (otherValue > 0) slices.push([otherCount > 1 ? `Other (${otherCount})` : "Other", otherValue]);
-  return slices;
-}
+const SOURCE_COLORS = {
+  claude: { dark: "#f0a060", light: "#d97736" },
+  codex: { dark: "#58a6ff", light: "#2563eb" },
+  opencode: { dark: "#56d364", light: "#16a34a" },
+  pi: { dark: "#f2cc60", light: "#ca8a04" },
+  kimi: { dark: "#39c5cf", light: "#0891b2" },
+  antigravity: { dark: "#c084fc", light: "#9333ea" },
+};
 
-function showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit) {
-  if (!segment) {
-    centerValue.textContent = compact(total);
-    centerLabel.textContent = unit;
-    tooltip.textContent = "";
-    tooltip.style.opacity = "0";
-    return;
-  }
-  centerValue.textContent = percentage(segment.value, total);
-  centerLabel.textContent = segment.label;
-  tooltip.textContent = `${segment.label} · ${compact(segment.value)} ${unit} · ${percentage(segment.value, total)}`;
-  tooltip.style.opacity = "1";
-}
-
-function renderDonutChart(items, total, unit, palette, otherColor, dark) {
+function renderRankedBreakdown(items, total, options) {
+  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
   if (items.length === 0 || total <= 0) {
     dv.paragraph(`No ${unit} data found.`);
     return;
   }
 
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const slices = groupSmallSlices(items, total);
-  let offset = 0;
-  const segments = slices.map(([label, value], index) => {
-    const start = offset;
-    offset += (value / total) * 100;
-    return {
-      label,
-      value,
-      start,
-      end: offset,
-      color: label.startsWith("Other") ? otherColor : palette[index % palette.length],
-    };
-  });
-  const details = segments
-    .map(({ label, value }) => `${label}: ${compact(value)} ${unit}, ${percentage(value, total)}`)
-    .join("; ");
+  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
+  const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
 
-  const chart = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${unit} distribution` },
+  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
+    label,
+    value,
+    isOther: false,
+    color: palette[index % palette.length],
+  }));
+  const rest = items.slice(maxVisibleRows);
+  if (rest.length > 0) {
+    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
+    visible.push({
+      label: `Other (${rest.length} more)`,
+      value: otherValue,
+      isOther: true,
+      color: otherColor,
+    });
+  }
+
+  const maxValue = Math.max(...visible.map((row) => row.value), 1);
+
+  const card = appendElement(dv.container, "div", "", {
+    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
     style: {
-      display: "flex",
-      flexWrap: "wrap",
-      alignItems: "center",
-      gap: "1.5rem",
       width: "100%",
       maxWidth: "100%",
-      minWidth: "0",
       boxSizing: "border-box",
       margin: "0.5rem 0 1.5rem",
-      padding: "1.15rem 1.2rem",
+      padding: "1.1rem 1.2rem 1rem",
       borderRadius: "12px",
       border: `1px solid ${borderColor}`,
       background: "var(--background-primary)",
     },
   });
 
-  const plotArea = appendElement(chart, "div", "", {
+  // Header
+  const header = appendElement(card, "div", "", {
     style: {
       display: "flex",
-      flex: "1 1 200px",
-      flexDirection: "column",
+      flexWrap: "wrap",
+      justifyContent: "space-between",
       alignItems: "center",
-      minWidth: "0",
+      gap: "0.5rem",
+      marginBottom: "0.75rem",
     },
   });
-
-  const plot = appendElement(plotArea, "div", "", {
-    attrs: { role: "img", "aria-label": details },
-    style: {
-      position: "relative",
-      width: "200px",
-      maxWidth: "100%",
-      aspectRatio: "1",
-      margin: "0 auto",
-      borderRadius: "50%",
-      background: `conic-gradient(${segments.map(({ color, start, end }) => `${color} ${start}% ${end}%`).join(", ")})`,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-    },
+  const headerLeft = appendElement(header, "div", "", {
+    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
   });
-
-  const hole = appendElement(plot, "div", "", {
+  appendElement(headerLeft, "span", title, {
     style: {
-      width: "62%",
-      height: "62%",
-      borderRadius: "50%",
-      background: "var(--background-primary)",
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      padding: "0.5rem",
-      boxSizing: "border-box",
-      textAlign: "center",
-      pointerEvents: "none",
-    },
-  });
-  const centerValue = appendElement(hole, "div", compact(total), {
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "1.15rem",
-      fontWeight: "750",
-      fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.15",
-    },
-  });
-  const centerLabel = appendElement(hole, "div", unit, {
-    style: {
-      marginTop: "0.15rem",
       color: "var(--text-muted)",
+      fontSize: "0.7rem",
+      fontWeight: "700",
+      letterSpacing: "0.08em",
+    },
+  });
+  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
+    style: {
+      padding: "0.14rem 0.5rem",
+      borderRadius: "999px",
       fontSize: "0.68rem",
-      maxWidth: "100%",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
+      fontWeight: "600",
+      fontVariantNumeric: "tabular-nums",
+      color: "var(--text-muted)",
+      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
     },
   });
 
-  const tooltip = appendElement(plotArea, "div", "", {
+  const defaultReadout = `${compact(total)} ${unit}`;
+  const readout = appendElement(header, "div", defaultReadout, {
     attrs: { "aria-live": "polite" },
     style: {
-      minHeight: "1.35rem",
-      marginTop: "0.55rem",
-      color: "var(--text-muted)",
-      fontSize: "0.74rem",
+      color: "var(--text-normal)",
+      fontSize: "0.8rem",
+      fontWeight: "650",
       fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.35",
-      opacity: "0",
-      textAlign: "center",
-      transition: "opacity 120ms ease-out",
     },
   });
 
-  const legend = appendElement(chart, "div", "", {
-    attrs: { role: "list", "aria-label": `${unit} distribution details` },
-    style: { flex: "2 1 260px", minWidth: "0", display: "flex", flexDirection: "column", gap: "0.55rem" },
+  // Segmented Proportion Ribbon
+  const ribbon = appendElement(card, "div", "", {
+    attrs: { role: "img", "aria-label": `${title} share ribbon` },
+    style: {
+      display: "flex",
+      gap: "2px",
+      width: "100%",
+      height: "10px",
+      borderRadius: "999px",
+      overflow: "hidden",
+      background: trackBg,
+      marginBottom: "0.95rem",
+    },
   });
 
+  const segEls = [];
   const rowEls = [];
-  const highlightRow = (activeIndex) => {
-    rowEls.forEach((el, idx) => {
-      el.style.opacity = activeIndex === null || activeIndex === idx ? "1" : "0.45";
+  const setActive = (activeIdx) => {
+    segEls.forEach((el, idx) => {
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
     });
+    rowEls.forEach((el, idx) => {
+      el.style.background = activeIdx === idx ? hoverBg : "transparent";
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
+    });
+    if (activeIdx === null) {
+      readout.textContent = defaultReadout;
+    } else {
+      const item = visible[activeIdx];
+      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
+    }
   };
 
-  plot.addEventListener("mousemove", (event) => {
-    const rect = plot.getBoundingClientRect();
-    const x = event.clientX - rect.left - rect.width / 2;
-    const y = event.clientY - rect.top - rect.height / 2;
-    const radius = Math.min(rect.width, rect.height) / 2;
-    const dist = Math.hypot(x, y);
-    if (dist > radius || dist < radius * 0.58) {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-      return;
-    }
-    const angle = (Math.atan2(y, x) * 180 / Math.PI + 450) % 360;
-    const position = angle / 3.6;
-    const idx = segments.findIndex(({ start, end }) => position >= start && position < end);
-    const activeIdx = idx >= 0 ? idx : segments.length - 1;
-    showSliceDetails(centerValue, centerLabel, tooltip, segments[activeIdx], total, unit);
-    highlightRow(activeIdx);
-  });
-  plot.addEventListener("mouseleave", () => {
-    showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-    highlightRow(null);
+  visible.forEach((item, idx) => {
+    const sharePct = (item.value / total) * 100;
+    const seg = appendElement(ribbon, "div", "", {
+      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
+      style: {
+        width: `${Math.max(sharePct, 0.8)}%`,
+        height: "100%",
+        background: item.color,
+        transition: "opacity 120ms ease",
+        cursor: "default",
+      },
+    });
+    seg.addEventListener("mouseenter", () => setActive(idx));
+    seg.addEventListener("mouseleave", () => setActive(null));
+    segEls.push(seg);
   });
 
-  segments.forEach((segment, idx) => {
-    const { label, value, color } = segment;
-    const share = percentage(value, total);
-    const pct = total > 0 ? (value / total) * 100 : 0;
-    const rowDetails = `${label}: ${compact(value)} ${unit}, ${share}`;
-    const row = appendElement(legend, "div", "", {
-      attrs: { role: "listitem", title: rowDetails, "aria-label": rowDetails },
+  // Ranked Rows
+  const list = appendElement(card, "div", "", {
+    attrs: { role: "list", "aria-label": `${title} ranking` },
+    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
+  });
+
+  visible.forEach((item, idx) => {
+    const share = percentage(item.value, total);
+    const relPct = (item.value / maxValue) * 100;
+    const parsed = parseLabel(item.label, item.isOther);
+
+    const row = appendElement(list, "div", "", {
+      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
       style: {
         display: "flex",
         flexDirection: "column",
-        gap: "0.24rem",
-        transition: "opacity 120ms ease",
+        gap: "0.3rem",
+        padding: "0.45rem 0.55rem",
+        borderRadius: "8px",
+        transition: "background 120ms ease, opacity 120ms ease",
       },
     });
+
     const top = appendElement(row, "div", "", {
       style: {
-        display: "grid",
-        gridTemplateColumns: "10px minmax(0, 1fr) auto",
+        display: "flex",
         alignItems: "center",
-        gap: "0.5rem",
+        justifyContent: "space-between",
+        gap: "0.6rem",
+        minWidth: "0",
       },
     });
-    appendElement(top, "span", "", {
-      style: { width: "10px", height: "10px", borderRadius: "3px", background: color },
-    });
-    appendElement(top, "span", label, {
-      attrs: { title: label },
+
+    const left = appendElement(top, "div", "", {
       style: {
+        display: "flex",
+        alignItems: "center",
+        gap: "0.45rem",
         minWidth: "0",
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "600",
-        lineHeight: "1.35",
+        flex: "1 1 auto",
+      },
+    });
+
+    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
+      style: {
+        width: "1.3rem",
+        flexShrink: "0",
+        color: "var(--text-faint)",
+        fontSize: "0.7rem",
+        fontFamily: "var(--font-monospace)",
+        fontVariantNumeric: "tabular-nums",
+      },
+    });
+
+    appendElement(left, "span", "", {
+      style: {
+        width: "8px",
+        height: "8px",
+        borderRadius: "2px",
+        background: item.color,
+        flexShrink: "0",
+      },
+    });
+
+    if (parsed.badge) {
+      const badgeTone = SOURCE_COLORS[parsed.badge.toLowerCase()];
+      const badgeColor = badgeTone ? (dark ? badgeTone.dark : badgeTone.light) : item.color;
+      appendElement(left, "span", parsed.badge, {
+        style: {
+          padding: "0.08rem 0.42rem",
+          borderRadius: "5px",
+          fontSize: "0.66rem",
+          fontWeight: "650",
+          letterSpacing: "0.02em",
+          flexShrink: "0",
+          color: badgeColor,
+          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
+        },
+      });
+    }
+
+    appendElement(left, "span", parsed.primary, {
+      style: {
+        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
+        fontSize: "0.82rem",
+        fontWeight: item.isOther ? "500" : "600",
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
+        minWidth: "0",
       },
     });
-    appendElement(top, "span", `${compact(value)} · ${share}`, {
+
+    if (parsed.secondary) {
+      appendElement(left, "span", parsed.secondary, {
+        style: {
+          color: "var(--text-faint)",
+          fontSize: "0.72rem",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          minWidth: "0",
+        },
+      });
+    }
+
+    const right = appendElement(top, "div", "", {
       style: {
-        color: "var(--text-muted)",
-        fontSize: "0.75rem",
+        display: "inline-flex",
+        alignItems: "baseline",
+        gap: "0.45rem",
+        flexShrink: "0",
         fontVariantNumeric: "tabular-nums",
         whiteSpace: "nowrap",
       },
     });
-    const track = appendElement(row, "div", "", {
+    appendElement(right, "span", compact(item.value), {
+      style: {
+        color: "var(--text-normal)",
+        fontSize: "0.8rem",
+        fontWeight: "650",
+      },
+    });
+    appendElement(right, "span", share, {
+      style: {
+        minWidth: "2.8rem",
+        textAlign: "right",
+        color: "var(--text-muted)",
+        fontSize: "0.72rem",
+      },
+    });
+
+    const barRow = appendElement(row, "div", "", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        paddingLeft: "1.75rem",
+      },
+    });
+    const track = appendElement(barRow, "div", "", {
       style: {
         width: "100%",
         height: "4px",
         borderRadius: "999px",
         overflow: "hidden",
-        background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)",
+        background: trackBg,
       },
     });
     appendElement(track, "div", "", {
       style: {
-        width: `${Math.max(pct, 1)}%`,
+        width: `${Math.max(relPct, 1.5)}%`,
         height: "100%",
         borderRadius: "999px",
-        background: color,
+        background: item.color,
       },
     });
-    row.addEventListener("mouseenter", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit);
-      highlightRow(idx);
-    });
-    row.addEventListener("mouseleave", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-    });
+
+    row.addEventListener("mouseenter", () => setActive(idx));
+    row.addEventListener("mouseleave", () => setActive(null));
     rowEls.push(row);
   });
 }
@@ -1233,7 +1285,20 @@ try {
   const palette = dark
     ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
     : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderDonutChart(ranked, total, "tokens", palette, dark ? "#6e7681" : "#94a3b8", dark);
+  renderRankedBreakdown(ranked, total, {
+    title: "MODEL DISTRIBUTION",
+    unit: "tokens",
+    itemNoun: "models",
+    palette,
+    otherColor: dark ? "#6e7681" : "#94a3b8",
+    dark,
+    parseLabel: (label, isOther) => {
+      if (isOther) return { badge: "", primary: label, secondary: "" };
+      const idx = label.indexOf("/");
+      if (idx === -1) return { badge: "", primary: label, secondary: "" };
+      return { badge: label.slice(0, idx), primary: label.slice(idx + 1), secondary: "" };
+    },
+  });
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1244,7 +1309,7 @@ try {
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
 const configuredHomePath = "__TOKENCHECK_HOME_PATH__";
-const minimumShare = 0.05;
+const maxVisibleRows = 8;
 
 function inferHomePath() {
   const basePath = app?.vault?.adapter?.basePath;
@@ -1271,6 +1336,8 @@ function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
 
+const exactNumber = new Intl.NumberFormat("en-US");
+
 function appendElement(parent, tag, text = "", options = {}) {
   const element = document.createElement(tag);
   if (text) element.textContent = text;
@@ -1296,263 +1363,283 @@ function percentage(value, total) {
   return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
 }
 
-function groupSmallSlices(items, total) {
-  const slices = [];
-  let otherValue = 0;
-  let otherCount = 0;
-  for (const [label, value] of items) {
-    if (total > 0 && value / total >= minimumShare) {
-      slices.push([label, value]);
-    } else {
-      otherValue += value;
-      otherCount += 1;
-    }
-  }
-  if (otherValue > 0) slices.push([otherCount > 1 ? `Other (${otherCount})` : "Other", otherValue]);
-  return slices;
-}
-
-function showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit) {
-  if (!segment) {
-    centerValue.textContent = compact(total);
-    centerLabel.textContent = unit;
-    tooltip.textContent = "";
-    tooltip.style.opacity = "0";
-    return;
-  }
-  centerValue.textContent = percentage(segment.value, total);
-  centerLabel.textContent = segment.label.split("/").pop() || segment.label;
-  tooltip.textContent = `${segment.label} · ${compact(segment.value)} ${unit} · ${percentage(segment.value, total)}`;
-  tooltip.style.opacity = "1";
-}
-
-function renderDonutChart(items, total, unit, palette, otherColor, dark) {
+function renderRankedBreakdown(items, total, options) {
+  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
   if (items.length === 0 || total <= 0) {
     dv.paragraph(`No ${unit} data found.`);
     return;
   }
 
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const slices = groupSmallSlices(items, total);
-  let offset = 0;
-  const segments = slices.map(([label, value], index) => {
-    const start = offset;
-    offset += (value / total) * 100;
-    return {
-      label,
-      value,
-      start,
-      end: offset,
-      color: label.startsWith("Other") ? otherColor : palette[index % palette.length],
-    };
-  });
-  const details = segments
-    .map(({ label, value }) => `${label}: ${compact(value)} ${unit}, ${percentage(value, total)}`)
-    .join("; ");
+  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
+  const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
 
-  const chart = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${unit} distribution` },
+  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
+    label,
+    value,
+    isOther: false,
+    color: palette[index % palette.length],
+  }));
+  const rest = items.slice(maxVisibleRows);
+  if (rest.length > 0) {
+    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
+    visible.push({
+      label: `Other (${rest.length} more)`,
+      value: otherValue,
+      isOther: true,
+      color: otherColor,
+    });
+  }
+
+  const maxValue = Math.max(...visible.map((row) => row.value), 1);
+
+  const card = appendElement(dv.container, "div", "", {
+    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
     style: {
-      display: "flex",
-      flexWrap: "wrap",
-      alignItems: "center",
-      gap: "1.5rem",
       width: "100%",
       maxWidth: "100%",
-      minWidth: "0",
       boxSizing: "border-box",
       margin: "0.5rem 0 1.5rem",
-      padding: "1.15rem 1.2rem",
+      padding: "1.1rem 1.2rem 1rem",
       borderRadius: "12px",
       border: `1px solid ${borderColor}`,
       background: "var(--background-primary)",
     },
   });
 
-  const plotArea = appendElement(chart, "div", "", {
+  const header = appendElement(card, "div", "", {
     style: {
       display: "flex",
-      flex: "1 1 200px",
-      flexDirection: "column",
+      flexWrap: "wrap",
+      justifyContent: "space-between",
       alignItems: "center",
-      minWidth: "0",
+      gap: "0.5rem",
+      marginBottom: "0.75rem",
     },
   });
-
-  const plot = appendElement(plotArea, "div", "", {
-    attrs: { role: "img", "aria-label": details },
-    style: {
-      position: "relative",
-      width: "200px",
-      maxWidth: "100%",
-      aspectRatio: "1",
-      margin: "0 auto",
-      borderRadius: "50%",
-      background: `conic-gradient(${segments.map(({ color, start, end }) => `${color} ${start}% ${end}%`).join(", ")})`,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-    },
+  const headerLeft = appendElement(header, "div", "", {
+    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
   });
-
-  const hole = appendElement(plot, "div", "", {
+  appendElement(headerLeft, "span", title, {
     style: {
-      width: "62%",
-      height: "62%",
-      borderRadius: "50%",
-      background: "var(--background-primary)",
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      padding: "0.5rem",
-      boxSizing: "border-box",
-      textAlign: "center",
-      pointerEvents: "none",
-    },
-  });
-  const centerValue = appendElement(hole, "div", compact(total), {
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "1.15rem",
-      fontWeight: "750",
-      fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.15",
-    },
-  });
-  const centerLabel = appendElement(hole, "div", unit, {
-    style: {
-      marginTop: "0.15rem",
       color: "var(--text-muted)",
+      fontSize: "0.7rem",
+      fontWeight: "700",
+      letterSpacing: "0.08em",
+    },
+  });
+  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
+    style: {
+      padding: "0.14rem 0.5rem",
+      borderRadius: "999px",
       fontSize: "0.68rem",
-      maxWidth: "100%",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
+      fontWeight: "600",
+      fontVariantNumeric: "tabular-nums",
+      color: "var(--text-muted)",
+      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
     },
   });
 
-  const tooltip = appendElement(plotArea, "div", "", {
+  const defaultReadout = `${compact(total)} ${unit}`;
+  const readout = appendElement(header, "div", defaultReadout, {
     attrs: { "aria-live": "polite" },
     style: {
-      minHeight: "1.35rem",
-      marginTop: "0.55rem",
-      color: "var(--text-muted)",
-      fontSize: "0.74rem",
+      color: "var(--text-normal)",
+      fontSize: "0.8rem",
+      fontWeight: "650",
       fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.35",
-      opacity: "0",
-      textAlign: "center",
-      transition: "opacity 120ms ease-out",
     },
   });
 
-  const legend = appendElement(chart, "div", "", {
-    attrs: { role: "list", "aria-label": `${unit} distribution details` },
-    style: { flex: "2 1 260px", minWidth: "0", display: "flex", flexDirection: "column", gap: "0.55rem" },
+  const ribbon = appendElement(card, "div", "", {
+    attrs: { role: "img", "aria-label": `${title} share ribbon` },
+    style: {
+      display: "flex",
+      gap: "2px",
+      width: "100%",
+      height: "10px",
+      borderRadius: "999px",
+      overflow: "hidden",
+      background: trackBg,
+      marginBottom: "0.95rem",
+    },
   });
 
+  const segEls = [];
   const rowEls = [];
-  const highlightRow = (activeIndex) => {
-    rowEls.forEach((el, idx) => {
-      el.style.opacity = activeIndex === null || activeIndex === idx ? "1" : "0.45";
+  const setActive = (activeIdx) => {
+    segEls.forEach((el, idx) => {
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
     });
+    rowEls.forEach((el, idx) => {
+      el.style.background = activeIdx === idx ? hoverBg : "transparent";
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
+    });
+    if (activeIdx === null) {
+      readout.textContent = defaultReadout;
+    } else {
+      const item = visible[activeIdx];
+      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
+    }
   };
 
-  plot.addEventListener("mousemove", (event) => {
-    const rect = plot.getBoundingClientRect();
-    const x = event.clientX - rect.left - rect.width / 2;
-    const y = event.clientY - rect.top - rect.height / 2;
-    const radius = Math.min(rect.width, rect.height) / 2;
-    const dist = Math.hypot(x, y);
-    if (dist > radius || dist < radius * 0.58) {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-      return;
-    }
-    const angle = (Math.atan2(y, x) * 180 / Math.PI + 450) % 360;
-    const position = angle / 3.6;
-    const idx = segments.findIndex(({ start, end }) => position >= start && position < end);
-    const activeIdx = idx >= 0 ? idx : segments.length - 1;
-    showSliceDetails(centerValue, centerLabel, tooltip, segments[activeIdx], total, unit);
-    highlightRow(activeIdx);
-  });
-  plot.addEventListener("mouseleave", () => {
-    showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-    highlightRow(null);
+  visible.forEach((item, idx) => {
+    const sharePct = (item.value / total) * 100;
+    const seg = appendElement(ribbon, "div", "", {
+      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
+      style: {
+        width: `${Math.max(sharePct, 0.8)}%`,
+        height: "100%",
+        background: item.color,
+        transition: "opacity 120ms ease",
+        cursor: "default",
+      },
+    });
+    seg.addEventListener("mouseenter", () => setActive(idx));
+    seg.addEventListener("mouseleave", () => setActive(null));
+    segEls.push(seg);
   });
 
-  segments.forEach((segment, idx) => {
-    const { label, value, color } = segment;
-    const share = percentage(value, total);
-    const pct = total > 0 ? (value / total) * 100 : 0;
-    const rowDetails = `${label}: ${compact(value)} ${unit}, ${share}`;
-    const row = appendElement(legend, "div", "", {
-      attrs: { role: "listitem", title: rowDetails, "aria-label": rowDetails },
+  const list = appendElement(card, "div", "", {
+    attrs: { role: "list", "aria-label": `${title} ranking` },
+    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
+  });
+
+  visible.forEach((item, idx) => {
+    const share = percentage(item.value, total);
+    const relPct = (item.value / maxValue) * 100;
+    const parsed = parseLabel(item.label, item.isOther);
+
+    const row = appendElement(list, "div", "", {
+      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
       style: {
         display: "flex",
         flexDirection: "column",
-        gap: "0.24rem",
-        transition: "opacity 120ms ease",
+        gap: "0.3rem",
+        padding: "0.45rem 0.55rem",
+        borderRadius: "8px",
+        transition: "background 120ms ease, opacity 120ms ease",
       },
     });
+
     const top = appendElement(row, "div", "", {
       style: {
-        display: "grid",
-        gridTemplateColumns: "10px minmax(0, 1fr) auto",
+        display: "flex",
         alignItems: "center",
-        gap: "0.5rem",
+        justifyContent: "space-between",
+        gap: "0.6rem",
+        minWidth: "0",
       },
     });
-    appendElement(top, "span", "", {
-      style: { width: "10px", height: "10px", borderRadius: "3px", background: color },
-    });
-    appendElement(top, "span", label, {
-      attrs: { title: label },
+
+    const left = appendElement(top, "div", "", {
       style: {
+        display: "flex",
+        alignItems: "center",
+        gap: "0.45rem",
         minWidth: "0",
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "600",
-        lineHeight: "1.35",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
+        flex: "1 1 auto",
+      },
+    });
+
+    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
+      style: {
+        width: "1.3rem",
+        flexShrink: "0",
+        color: "var(--text-faint)",
+        fontSize: "0.7rem",
+        fontFamily: "var(--font-monospace)",
+        fontVariantNumeric: "tabular-nums",
+      },
+    });
+
+    appendElement(left, "span", "", {
+      style: {
+        width: "8px",
+        height: "8px",
+        borderRadius: "2px",
+        background: item.color,
+        flexShrink: "0",
+      },
+    });
+
+    appendElement(left, "span", parsed.primary, {
+      style: {
+        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
+        fontSize: "0.82rem",
+        fontWeight: item.isOther ? "500" : "600",
+        flexShrink: "0",
         whiteSpace: "nowrap",
       },
     });
-    appendElement(top, "span", `${compact(value)} · ${share}`, {
+
+    if (parsed.secondary) {
+      appendElement(left, "span", parsed.secondary, {
+        style: {
+          color: "var(--text-faint)",
+          fontSize: "0.72rem",
+          fontFamily: "var(--font-monospace)",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          minWidth: "0",
+        },
+      });
+    }
+
+    const right = appendElement(top, "div", "", {
       style: {
-        color: "var(--text-muted)",
-        fontSize: "0.75rem",
+        display: "inline-flex",
+        alignItems: "baseline",
+        gap: "0.45rem",
+        flexShrink: "0",
         fontVariantNumeric: "tabular-nums",
         whiteSpace: "nowrap",
       },
     });
-    const track = appendElement(row, "div", "", {
+    appendElement(right, "span", compact(item.value), {
+      style: {
+        color: "var(--text-normal)",
+        fontSize: "0.8rem",
+        fontWeight: "650",
+      },
+    });
+    appendElement(right, "span", share, {
+      style: {
+        minWidth: "2.8rem",
+        textAlign: "right",
+        color: "var(--text-muted)",
+        fontSize: "0.72rem",
+      },
+    });
+
+    const barRow = appendElement(row, "div", "", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        paddingLeft: "1.75rem",
+      },
+    });
+    const track = appendElement(barRow, "div", "", {
       style: {
         width: "100%",
         height: "4px",
         borderRadius: "999px",
         overflow: "hidden",
-        background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)",
+        background: trackBg,
       },
     });
     appendElement(track, "div", "", {
       style: {
-        width: `${Math.max(pct, 1)}%`,
+        width: `${Math.max(relPct, 1.5)}%`,
         height: "100%",
         borderRadius: "999px",
-        background: color,
+        background: item.color,
       },
     });
-    row.addEventListener("mouseenter", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit);
-      highlightRow(idx);
-    });
-    row.addEventListener("mouseleave", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-    });
+
+    row.addEventListener("mouseenter", () => setActive(idx));
+    row.addEventListener("mouseleave", () => setActive(null));
     rowEls.push(row);
   });
 }
@@ -1566,7 +1653,21 @@ try {
   const palette = dark
     ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
     : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderDonutChart(ranked, total, "tokens", palette, dark ? "#6e7681" : "#94a3b8", dark);
+  renderRankedBreakdown(ranked, total, {
+    title: "PROJECT DISTRIBUTION",
+    unit: "tokens",
+    itemNoun: "projects",
+    palette,
+    otherColor: dark ? "#6e7681" : "#94a3b8",
+    dark,
+    parseLabel: (label, isOther) => {
+      if (isOther) return { primary: label, secondary: "" };
+      const clean = label.replace(/\/+$/, "");
+      const idx = clean.lastIndexOf("/");
+      if (idx === -1) return { primary: clean, secondary: "" };
+      return { primary: clean.slice(idx + 1) || clean, secondary: clean.slice(0, idx) };
+    },
+  });
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1576,11 +1677,13 @@ try {
 
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
-const minimumShare = 0.05;
+const maxVisibleRows = 8;
 
 function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
+
+const exactNumber = new Intl.NumberFormat("en-US");
 
 function appendElement(parent, tag, text = "", options = {}) {
   const element = document.createElement(tag);
@@ -1607,263 +1710,298 @@ function percentage(value, total) {
   return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
 }
 
-function groupSmallSlices(items, total) {
-  const slices = [];
-  let otherValue = 0;
-  let otherCount = 0;
-  for (const [label, value] of items) {
-    if (total > 0 && value / total >= minimumShare) {
-      slices.push([label, value]);
-    } else {
-      otherValue += value;
-      otherCount += 1;
-    }
-  }
-  if (otherValue > 0) slices.push([otherCount > 1 ? `Other (${otherCount})` : "Other", otherValue]);
-  return slices;
-}
+const SOURCE_COLORS = {
+  claude: { dark: "#f0a060", light: "#d97736" },
+  codex: { dark: "#58a6ff", light: "#2563eb" },
+  opencode: { dark: "#56d364", light: "#16a34a" },
+  pi: { dark: "#f2cc60", light: "#ca8a04" },
+  kimi: { dark: "#39c5cf", light: "#0891b2" },
+  antigravity: { dark: "#c084fc", light: "#9333ea" },
+};
 
-function showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit) {
-  if (!segment) {
-    centerValue.textContent = compact(total);
-    centerLabel.textContent = unit;
-    tooltip.textContent = "";
-    tooltip.style.opacity = "0";
-    return;
-  }
-  centerValue.textContent = percentage(segment.value, total);
-  centerLabel.textContent = segment.label;
-  tooltip.textContent = `${segment.label} · ${compact(segment.value)} ${unit} · ${percentage(segment.value, total)}`;
-  tooltip.style.opacity = "1";
-}
-
-function renderDonutChart(items, total, unit, palette, otherColor, dark) {
+function renderRankedBreakdown(items, total, options) {
+  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
   if (items.length === 0 || total <= 0) {
     dv.paragraph(`No ${unit} data found.`);
     return;
   }
 
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const slices = groupSmallSlices(items, total);
-  let offset = 0;
-  const segments = slices.map(([label, value], index) => {
-    const start = offset;
-    offset += (value / total) * 100;
-    return {
-      label,
-      value,
-      start,
-      end: offset,
-      color: label.startsWith("Other") ? otherColor : palette[index % palette.length],
-    };
-  });
-  const details = segments
-    .map(({ label, value }) => `${label}: ${compact(value)} ${unit}, ${percentage(value, total)}`)
-    .join("; ");
+  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
+  const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
 
-  const chart = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${unit} distribution` },
+  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
+    label,
+    value,
+    isOther: false,
+    color: palette[index % palette.length],
+  }));
+  const rest = items.slice(maxVisibleRows);
+  if (rest.length > 0) {
+    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
+    visible.push({
+      label: `Other (${rest.length} more)`,
+      value: otherValue,
+      isOther: true,
+      color: otherColor,
+    });
+  }
+
+  const maxValue = Math.max(...visible.map((row) => row.value), 1);
+
+  const card = appendElement(dv.container, "div", "", {
+    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
     style: {
-      display: "flex",
-      flexWrap: "wrap",
-      alignItems: "center",
-      gap: "1.5rem",
       width: "100%",
       maxWidth: "100%",
-      minWidth: "0",
       boxSizing: "border-box",
       margin: "0.5rem 0 1.5rem",
-      padding: "1.15rem 1.2rem",
+      padding: "1.1rem 1.2rem 1rem",
       borderRadius: "12px",
       border: `1px solid ${borderColor}`,
       background: "var(--background-primary)",
     },
   });
 
-  const plotArea = appendElement(chart, "div", "", {
+  const header = appendElement(card, "div", "", {
     style: {
       display: "flex",
-      flex: "1 1 200px",
-      flexDirection: "column",
+      flexWrap: "wrap",
+      justifyContent: "space-between",
       alignItems: "center",
-      minWidth: "0",
+      gap: "0.5rem",
+      marginBottom: "0.75rem",
     },
   });
-
-  const plot = appendElement(plotArea, "div", "", {
-    attrs: { role: "img", "aria-label": details },
-    style: {
-      position: "relative",
-      width: "200px",
-      maxWidth: "100%",
-      aspectRatio: "1",
-      margin: "0 auto",
-      borderRadius: "50%",
-      background: `conic-gradient(${segments.map(({ color, start, end }) => `${color} ${start}% ${end}%`).join(", ")})`,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-    },
+  const headerLeft = appendElement(header, "div", "", {
+    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
   });
-
-  const hole = appendElement(plot, "div", "", {
+  appendElement(headerLeft, "span", title, {
     style: {
-      width: "62%",
-      height: "62%",
-      borderRadius: "50%",
-      background: "var(--background-primary)",
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      padding: "0.5rem",
-      boxSizing: "border-box",
-      textAlign: "center",
-      pointerEvents: "none",
-    },
-  });
-  const centerValue = appendElement(hole, "div", compact(total), {
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "1.15rem",
-      fontWeight: "750",
-      fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.15",
-    },
-  });
-  const centerLabel = appendElement(hole, "div", unit, {
-    style: {
-      marginTop: "0.15rem",
       color: "var(--text-muted)",
+      fontSize: "0.7rem",
+      fontWeight: "700",
+      letterSpacing: "0.08em",
+    },
+  });
+  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
+    style: {
+      padding: "0.14rem 0.5rem",
+      borderRadius: "999px",
       fontSize: "0.68rem",
-      maxWidth: "100%",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
+      fontWeight: "600",
+      fontVariantNumeric: "tabular-nums",
+      color: "var(--text-muted)",
+      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
     },
   });
 
-  const tooltip = appendElement(plotArea, "div", "", {
+  const defaultReadout = `${compact(total)} ${unit}`;
+  const readout = appendElement(header, "div", defaultReadout, {
     attrs: { "aria-live": "polite" },
     style: {
-      minHeight: "1.35rem",
-      marginTop: "0.55rem",
-      color: "var(--text-muted)",
-      fontSize: "0.74rem",
+      color: "var(--text-normal)",
+      fontSize: "0.8rem",
+      fontWeight: "650",
       fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.35",
-      opacity: "0",
-      textAlign: "center",
-      transition: "opacity 120ms ease-out",
     },
   });
 
-  const legend = appendElement(chart, "div", "", {
-    attrs: { role: "list", "aria-label": `${unit} distribution details` },
-    style: { flex: "2 1 260px", minWidth: "0", display: "flex", flexDirection: "column", gap: "0.55rem" },
+  const ribbon = appendElement(card, "div", "", {
+    attrs: { role: "img", "aria-label": `${title} share ribbon` },
+    style: {
+      display: "flex",
+      gap: "2px",
+      width: "100%",
+      height: "10px",
+      borderRadius: "999px",
+      overflow: "hidden",
+      background: trackBg,
+      marginBottom: "0.95rem",
+    },
   });
 
+  const segEls = [];
   const rowEls = [];
-  const highlightRow = (activeIndex) => {
-    rowEls.forEach((el, idx) => {
-      el.style.opacity = activeIndex === null || activeIndex === idx ? "1" : "0.45";
+  const setActive = (activeIdx) => {
+    segEls.forEach((el, idx) => {
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
     });
+    rowEls.forEach((el, idx) => {
+      el.style.background = activeIdx === idx ? hoverBg : "transparent";
+      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
+    });
+    if (activeIdx === null) {
+      readout.textContent = defaultReadout;
+    } else {
+      const item = visible[activeIdx];
+      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
+    }
   };
 
-  plot.addEventListener("mousemove", (event) => {
-    const rect = plot.getBoundingClientRect();
-    const x = event.clientX - rect.left - rect.width / 2;
-    const y = event.clientY - rect.top - rect.height / 2;
-    const radius = Math.min(rect.width, rect.height) / 2;
-    const dist = Math.hypot(x, y);
-    if (dist > radius || dist < radius * 0.58) {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-      return;
-    }
-    const angle = (Math.atan2(y, x) * 180 / Math.PI + 450) % 360;
-    const position = angle / 3.6;
-    const idx = segments.findIndex(({ start, end }) => position >= start && position < end);
-    const activeIdx = idx >= 0 ? idx : segments.length - 1;
-    showSliceDetails(centerValue, centerLabel, tooltip, segments[activeIdx], total, unit);
-    highlightRow(activeIdx);
-  });
-  plot.addEventListener("mouseleave", () => {
-    showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-    highlightRow(null);
+  visible.forEach((item, idx) => {
+    const sharePct = (item.value / total) * 100;
+    const seg = appendElement(ribbon, "div", "", {
+      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
+      style: {
+        width: `${Math.max(sharePct, 0.8)}%`,
+        height: "100%",
+        background: item.color,
+        transition: "opacity 120ms ease",
+        cursor: "default",
+      },
+    });
+    seg.addEventListener("mouseenter", () => setActive(idx));
+    seg.addEventListener("mouseleave", () => setActive(null));
+    segEls.push(seg);
   });
 
-  segments.forEach((segment, idx) => {
-    const { label, value, color } = segment;
-    const share = percentage(value, total);
-    const pct = total > 0 ? (value / total) * 100 : 0;
-    const rowDetails = `${label}: ${compact(value)} ${unit}, ${share}`;
-    const row = appendElement(legend, "div", "", {
-      attrs: { role: "listitem", title: rowDetails, "aria-label": rowDetails },
+  const list = appendElement(card, "div", "", {
+    attrs: { role: "list", "aria-label": `${title} ranking` },
+    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
+  });
+
+  visible.forEach((item, idx) => {
+    const share = percentage(item.value, total);
+    const relPct = (item.value / maxValue) * 100;
+    const parsed = parseLabel(item.label, item.isOther);
+
+    const row = appendElement(list, "div", "", {
+      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
       style: {
         display: "flex",
         flexDirection: "column",
-        gap: "0.24rem",
-        transition: "opacity 120ms ease",
+        gap: "0.3rem",
+        padding: "0.45rem 0.55rem",
+        borderRadius: "8px",
+        transition: "background 120ms ease, opacity 120ms ease",
       },
     });
+
     const top = appendElement(row, "div", "", {
       style: {
-        display: "grid",
-        gridTemplateColumns: "10px minmax(0, 1fr) auto",
+        display: "flex",
         alignItems: "center",
-        gap: "0.5rem",
+        justifyContent: "space-between",
+        gap: "0.6rem",
+        minWidth: "0",
       },
     });
-    appendElement(top, "span", "", {
-      style: { width: "10px", height: "10px", borderRadius: "3px", background: color },
-    });
-    appendElement(top, "span", label, {
-      attrs: { title: label },
+
+    const left = appendElement(top, "div", "", {
       style: {
+        display: "flex",
+        alignItems: "center",
+        gap: "0.45rem",
         minWidth: "0",
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "600",
-        lineHeight: "1.35",
+        flex: "1 1 auto",
+      },
+    });
+
+    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
+      style: {
+        width: "1.3rem",
+        flexShrink: "0",
+        color: "var(--text-faint)",
+        fontSize: "0.7rem",
+        fontFamily: "var(--font-monospace)",
+        fontVariantNumeric: "tabular-nums",
+      },
+    });
+
+    appendElement(left, "span", "", {
+      style: {
+        width: "8px",
+        height: "8px",
+        borderRadius: "2px",
+        background: item.color,
+        flexShrink: "0",
+      },
+    });
+
+    if (parsed.badge) {
+      const badgeTone = SOURCE_COLORS[parsed.badge.toLowerCase()];
+      const badgeColor = badgeTone ? (dark ? badgeTone.dark : badgeTone.light) : item.color;
+      appendElement(left, "span", parsed.badge, {
+        style: {
+          padding: "0.08rem 0.42rem",
+          borderRadius: "5px",
+          fontSize: "0.66rem",
+          fontWeight: "650",
+          letterSpacing: "0.02em",
+          flexShrink: "0",
+          color: badgeColor,
+          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
+        },
+      });
+    }
+
+    appendElement(left, "span", parsed.primary, {
+      style: {
+        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
+        fontSize: "0.82rem",
+        fontWeight: item.isOther ? "500" : "600",
+        fontFamily: item.isOther ? "inherit" : "var(--font-monospace)",
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
+        minWidth: "0",
       },
     });
-    appendElement(top, "span", `${compact(value)} · ${share}`, {
+
+    const right = appendElement(top, "div", "", {
       style: {
-        color: "var(--text-muted)",
-        fontSize: "0.75rem",
+        display: "inline-flex",
+        alignItems: "baseline",
+        gap: "0.45rem",
+        flexShrink: "0",
         fontVariantNumeric: "tabular-nums",
         whiteSpace: "nowrap",
       },
     });
-    const track = appendElement(row, "div", "", {
+    appendElement(right, "span", compact(item.value), {
+      style: {
+        color: "var(--text-normal)",
+        fontSize: "0.8rem",
+        fontWeight: "650",
+      },
+    });
+    appendElement(right, "span", share, {
+      style: {
+        minWidth: "2.8rem",
+        textAlign: "right",
+        color: "var(--text-muted)",
+        fontSize: "0.72rem",
+      },
+    });
+
+    const barRow = appendElement(row, "div", "", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        paddingLeft: "1.75rem",
+      },
+    });
+    const track = appendElement(barRow, "div", "", {
       style: {
         width: "100%",
         height: "4px",
         borderRadius: "999px",
         overflow: "hidden",
-        background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)",
+        background: trackBg,
       },
     });
     appendElement(track, "div", "", {
       style: {
-        width: `${Math.max(pct, 1)}%`,
+        width: `${Math.max(relPct, 1.5)}%`,
         height: "100%",
         borderRadius: "999px",
-        background: color,
+        background: item.color,
       },
     });
-    row.addEventListener("mouseenter", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, segment, total, unit);
-      highlightRow(idx);
-    });
-    row.addEventListener("mouseleave", () => {
-      showSliceDetails(centerValue, centerLabel, tooltip, null, total, unit);
-      highlightRow(null);
-    });
+
+    row.addEventListener("mouseenter", () => setActive(idx));
+    row.addEventListener("mouseleave", () => setActive(null));
     rowEls.push(row);
   });
 }
@@ -1877,7 +2015,20 @@ try {
   const palette = dark
     ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
     : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderDonutChart(ranked, total, "calls", palette, dark ? "#6e7681" : "#94a3b8", dark);
+  renderRankedBreakdown(ranked, total, {
+    title: "TOOL CALLS",
+    unit: "calls",
+    itemNoun: "tools",
+    palette,
+    otherColor: dark ? "#6e7681" : "#94a3b8",
+    dark,
+    parseLabel: (label, isOther) => {
+      if (isOther) return { badge: "", primary: label };
+      const idx = label.indexOf("/");
+      if (idx === -1) return { badge: "", primary: label };
+      return { badge: label.slice(0, idx), primary: label.slice(idx + 1) };
+    },
+  });
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }

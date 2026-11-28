@@ -2766,17 +2766,12 @@ mod tests {
         assert!(markdown.contains("BY AGENT"));
         assert!(markdown.contains("LAST 14 DAYS"));
         assert!(markdown.contains("const rangeStart = addDays(today, -364);"));
-        assert_eq!(markdown.matches("const minimumShare = 0.05;").count(), 3);
-        assert_eq!(markdown.matches("function groupSmallSlices").count(), 3);
-        assert_eq!(markdown.matches("function renderDonutChart").count(), 3);
-        assert_eq!(markdown.matches("value / total >= minimumShare").count(), 3);
-        assert_eq!(markdown.matches("function showSliceDetails").count(), 3);
         assert_eq!(
-            markdown
-                .matches("plot.addEventListener(\"mousemove\"")
-                .count(),
+            markdown.matches("function renderRankedBreakdown").count(),
             3
         );
+        assert_eq!(markdown.matches("share ribbon").count(), 3);
+        assert!(!markdown.contains("conic-gradient"));
         assert!(markdown.contains("const summaryGrid = appendElement"));
         assert!(!markdown.contains("title: details"));
         assert!(!markdown.contains("dv.table("));
