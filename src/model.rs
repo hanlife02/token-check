@@ -11,6 +11,7 @@ pub enum Source {
     Pi,
     #[serde(rename = "kimi")]
     KimiCode,
+    Antigravity,
 }
 
 impl Source {
@@ -21,6 +22,7 @@ impl Source {
             Source::OpenCode => "opencode",
             Source::Pi => "pi",
             Source::KimiCode => "kimi",
+            Source::Antigravity => "antigravity",
         }
     }
 }
@@ -141,6 +143,10 @@ impl Roots {
     pub fn kimi_sessions(&self) -> PathBuf {
         self.home.join(".kimi-code").join("sessions")
     }
+
+    pub fn antigravity_root(&self) -> PathBuf {
+        self.home.join(".gemini").join("antigravity")
+    }
 }
 
 pub type UsageMap<K> = BTreeMap<K, Usage>;
@@ -204,6 +210,21 @@ mod tests {
 
         // Then
         assert_eq!(sessions, PathBuf::from("/tmp/user/.pi/agent/sessions"));
+    }
+
+    #[test]
+    fn labels_antigravity_source_and_resolves_root() {
+        let source = Source::Antigravity;
+        let roots = Roots {
+            home: PathBuf::from("/tmp/user"),
+        };
+
+        assert_eq!(source.label(), "antigravity");
+        assert_eq!(serde_json::to_string(&source).unwrap(), r#""antigravity""#);
+        assert_eq!(
+            roots.antigravity_root(),
+            PathBuf::from("/tmp/user/.gemini/antigravity")
+        );
     }
 
     #[test]

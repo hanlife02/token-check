@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod antigravity;
 pub mod billing;
 pub mod claude_code;
 pub mod codex;
@@ -35,9 +36,18 @@ const HEATMAP_LABEL_WIDTH: usize = 8;
 const HEATMAP_WEEK_WIDTH: usize = 3;
 const OBSIDIAN_DASHBOARD_TEMPLATE: &str = include_str!("../assets/obsidian-dashboard.md");
 
+const ALL_SOURCES: [Source; 6] = [
+    Source::Claude,
+    Source::Codex,
+    Source::OpenCode,
+    Source::Pi,
+    Source::KimiCode,
+    Source::Antigravity,
+];
+
 #[derive(Parser, Debug)]
 #[command(name = "tokencheck")]
-#[command(about = "Local Claude Code, Codex, OpenCode, Pi, and Kimi Code usage stats")]
+#[command(about = "Local Claude Code, Codex, OpenCode, Pi, Kimi Code, and Antigravity usage stats")]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
@@ -153,6 +163,8 @@ enum SourceFilter {
     Pi,
     #[value(name = "kimi", alias = "kimi-code", alias = "kimicode", alias = "kc")]
     KimiCode,
+    #[value(name = "antigravity", alias = "agy", alias = "ag")]
+    Antigravity,
 }
 
 impl From<SourcePreference> for SourceFilter {
@@ -164,6 +176,7 @@ impl From<SourcePreference> for SourceFilter {
             SourcePreference::OpenCode => SourceFilter::OpenCode,
             SourcePreference::Pi => SourceFilter::Pi,
             SourcePreference::KimiCode => SourceFilter::KimiCode,
+            SourcePreference::Antigravity => SourceFilter::Antigravity,
         }
     }
 }
@@ -177,6 +190,7 @@ impl From<SourceFilter> for SourcePreference {
             SourceFilter::OpenCode => SourcePreference::OpenCode,
             SourceFilter::Pi => SourcePreference::Pi,
             SourceFilter::KimiCode => SourcePreference::KimiCode,
+            SourceFilter::Antigravity => SourcePreference::Antigravity,
         }
     }
 }
@@ -190,6 +204,7 @@ impl SourceFilter {
             SourceFilter::OpenCode => "opencode",
             SourceFilter::Pi => "pi",
             SourceFilter::KimiCode => "kimi",
+            SourceFilter::Antigravity => "antigravity",
         }
     }
 }
@@ -725,6 +740,14 @@ fn run_doctor(
             describe_path_status(&path, language),
         ));
     }
+    if source_filter_includes(filter, Source::Antigravity) {
+        let path = roots.antigravity_root();
+        rows.push(doctor_row(
+            label_antigravity_data_dir(language),
+            path.exists(),
+            describe_path_status(&path, language),
+        ));
+    }
 
     let mut snapshot_has_usage = false;
     if data_file.exists() {
@@ -826,6 +849,7 @@ fn source_filter_includes(filter: SourceFilter, source: Source) -> bool {
             | (SourceFilter::OpenCode, Source::OpenCode)
             | (SourceFilter::Pi, Source::Pi)
             | (SourceFilter::KimiCode, Source::KimiCode)
+            | (SourceFilter::Antigravity, Source::Antigravity)
     )
 }
 
@@ -910,7 +934,7 @@ fn prompt_language(current: Language) -> Result<Language> {
 fn prompt_source(language: Language, current: SourcePreference) -> Result<SourcePreference> {
     loop {
         let prompt = format!(
-            "{} [all/claude/codex/opencode/pi/kimi] ({}: {}): ",
+            "{} [all/claude/codex/opencode/pi/kimi/antigravity] ({}: {}): ",
             label_config_source(language),
             label_current(language),
             current.as_str()
@@ -1034,6 +1058,9 @@ fn localized_warning(language: Language, warning: &str) -> String {
     if let Some(path) = warning.strip_prefix("Kimi Code data directory not found: ") {
         return format!("未找到 Kimi Code 数据目录: {path}");
     }
+    if let Some(path) = warning.strip_prefix("Antigravity data directory not found: ") {
+        return format!("未找到 Antigravity 数据目录: {path}");
+    }
     if let Some(err) = warning.strip_prefix("Failed to walk Claude Code data: ") {
         return format!("遍历 Claude Code 数据失败: {err}");
     }
@@ -1048,6 +1075,9 @@ fn localized_warning(language: Language, warning: &str) -> String {
     }
     if let Some(err) = warning.strip_prefix("Failed to walk Kimi Code data: ") {
         return format!("遍历 Kimi Code 数据失败: {err}");
+    }
+    if let Some(err) = warning.strip_prefix("Failed to walk Antigravity data: ") {
+        return format!("遍历 Antigravity 数据失败: {err}");
     }
     if let Some(err) = warning.strip_prefix("Failed to walk OpenCode session data: ") {
         return format!("遍历 OpenCode 会话数据失败: {err}");
@@ -1072,6 +1102,12 @@ fn localized_warning(language: Language, warning: &str) -> String {
     }
     if let Some(rest) = warning.strip_prefix("Failed to read Kimi Code file ") {
         return format!("读取 Kimi Code 文件失败: {rest}");
+    }
+    if let Some(rest) = warning.strip_prefix("Failed to read Antigravity file ") {
+        return format!("读取 Antigravity 文件失败: {rest}");
+    }
+    if let Some(rest) = warning.strip_prefix("Failed to read Antigravity database ") {
+        return format!("读取 Antigravity 数据库失败: {rest}");
     }
     if let Some(rest) = warning.strip_prefix("Invalid JSON in ") {
         return format!("无效 JSON: {rest}");
@@ -1248,6 +1284,18 @@ fn label_kimi_data_dir(language: Language) -> &'static str {
     text(language, "Kimi Code data directory", "Kimi Code 数据目录")
 }
 
+fn label_antigravity_data_dir(language: Language) -> &'static str {
+    text(
+        language,
+        "Antigravity data directory",
+        "Antigravity 数据目录",
+    )
+}
+
+fn label_collected_agents(language: Language) -> &'static str {
+    text(language, "collected agents", "已收集 agent")
+}
+
 fn label_snapshot_file(language: Language) -> &'static str {
     text(language, "Snapshot file", "快照文件")
 }
@@ -1291,8 +1339,8 @@ fn label_invalid_language(language: Language) -> &'static str {
 fn label_invalid_source(language: Language) -> &'static str {
     text(
         language,
-        "Invalid source. Use all, claude, codex, opencode, pi, or kimi.",
-        "无效数据来源。请输入 all、claude、codex、opencode、pi 或 kimi。",
+        "Invalid source. Use all, claude, codex, opencode, pi, kimi, or antigravity.",
+        "无效数据来源。请输入 all、claude、codex、opencode、pi、kimi 或 antigravity。",
     )
 }
 
@@ -1493,6 +1541,9 @@ fn collect_data(filter: SourceFilter, roots: &Roots) -> Result<ReportData> {
     if matches!(filter, SourceFilter::All | SourceFilter::KimiCode) {
         data.merge(kimi_code::collect(&roots.kimi_sessions())?);
     }
+    if matches!(filter, SourceFilter::All | SourceFilter::Antigravity) {
+        data.merge(antigravity::collect(&roots.antigravity_root())?);
+    }
     Ok(data)
 }
 
@@ -1532,7 +1583,8 @@ fn run_fetch(
         home: home.unwrap_or(home_dir()?),
     };
     let incoming = collect_data(filter, &roots)?;
-    let warnings = incoming.warnings.clone();
+    let collected_sources = collected_token_sources(&incoming);
+    let warnings = filter_fetch_warnings(&incoming.warnings);
     let obsidian_incoming = obsidian_snapshot.as_ref().map(|_| incoming.clone());
     let file_exists = data_file.exists();
     let mut existing = snapshot::load_or_default(&data_file)?;
@@ -1554,6 +1606,10 @@ fn run_fetch(
             data_file.display()
         );
     }
+    println!(
+        "{}",
+        format_collected_agents_line(&collected_sources, language)
+    );
     println!(
         "{}: {} -> {}",
         label_sessions(language),
@@ -1610,6 +1666,39 @@ fn run_fetch(
     Ok(())
 }
 
+fn collected_token_sources(data: &ReportData) -> Vec<Source> {
+    ALL_SOURCES
+        .iter()
+        .copied()
+        .filter(|source| {
+            data.usage_events
+                .iter()
+                .any(|event| event.source == *source && event.usage.computed_total() > 0)
+        })
+        .collect()
+}
+
+fn format_collected_agents_line(sources: &[Source], language: Language) -> String {
+    let agents = if sources.is_empty() {
+        label_none(language).to_string()
+    } else {
+        sources
+            .iter()
+            .map(|source| source.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{}: {agents}", label_collected_agents(language))
+}
+
+fn filter_fetch_warnings(warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .filter(|warning| !warning.contains(" data directory not found: "))
+        .cloned()
+        .collect()
+}
+
 fn filter_data(mut data: ReportData, filter: SourceFilter) -> ReportData {
     if matches!(filter, SourceFilter::All) {
         return data;
@@ -1644,6 +1733,7 @@ fn source_matches(source: Source, filter: SourceFilter) -> bool {
             | (Source::OpenCode, SourceFilter::OpenCode)
             | (Source::Pi, SourceFilter::Pi)
             | (Source::KimiCode, SourceFilter::KimiCode)
+            | (Source::Antigravity, SourceFilter::Antigravity)
     )
 }
 
@@ -1672,14 +1762,7 @@ impl From<&ReportData> for DataCounts {
 
 fn print_summary(data: &ReportData, language: Language, pricing: &billing::Pricing) {
     let mut rows = Vec::new();
-    let sources = [
-        Source::Claude,
-        Source::Codex,
-        Source::OpenCode,
-        Source::Pi,
-        Source::KimiCode,
-    ];
-    for source in sources {
+    for source in ALL_SOURCES {
         let session_count = unique_sessions(data, Some(source));
         let usage_events = data
             .usage_events
@@ -2507,7 +2590,8 @@ fn home_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_date_filter, describe_counts, fit_histogram_label, format_cost, format_dollars,
+        apply_date_filter, collected_token_sources, describe_counts, filter_fetch_warnings,
+        fit_histogram_label, format_collected_agents_line, format_cost, format_dollars,
         format_number, heatmap_level, histogram_height, localized_warning, max_heatmap_weeks,
         max_histogram_columns, obsidian_dashboard_markdown_with_home,
         obsidian_dataview_snapshot_path, source_filter_includes, write_obsidian_dashboard,
@@ -2624,6 +2708,18 @@ mod tests {
         assert!(source_filter_includes(SourceFilter::All, Source::KimiCode));
         assert!(!source_filter_includes(SourceFilter::KimiCode, Source::Pi));
         assert!(!source_filter_includes(SourceFilter::Pi, Source::KimiCode));
+        assert!(source_filter_includes(
+            SourceFilter::Antigravity,
+            Source::Antigravity
+        ));
+        assert!(source_filter_includes(
+            SourceFilter::All,
+            Source::Antigravity
+        ));
+        assert!(!source_filter_includes(
+            SourceFilter::Antigravity,
+            Source::Codex
+        ));
     }
 
     #[test]
@@ -2756,8 +2852,54 @@ mod tests {
             "未找到 Codex 数据目录: /tmp/.codex/sessions"
         );
         assert_eq!(
+            localized_warning(
+                Language::Zh,
+                "Antigravity data directory not found: /tmp/.gemini/antigravity"
+            ),
+            "未找到 Antigravity 数据目录: /tmp/.gemini/antigravity"
+        );
+        assert_eq!(
             localized_warning(Language::En, "Failed to walk Claude Code data: denied"),
             "Failed to walk Claude Code data: denied"
+        );
+    }
+
+    #[test]
+    fn summarizes_collected_agents_and_hides_missing_dir_warnings_on_fetch() {
+        let mut antigravity_event = usage_event("2026-11-28");
+        antigravity_event.source = Source::Antigravity;
+        let mut zero_pi_event = usage_event("2026-11-28");
+        zero_pi_event.source = Source::Pi;
+        zero_pi_event.usage.total = 0;
+
+        let data = ReportData {
+            usage_events: vec![usage_event("2026-11-28"), antigravity_event, zero_pi_event],
+            ..ReportData::default()
+        };
+
+        let sources = collected_token_sources(&data);
+        assert_eq!(sources, vec![Source::Codex, Source::Antigravity]);
+        assert_eq!(
+            format_collected_agents_line(&sources, Language::En),
+            "collected agents: codex, antigravity"
+        );
+        assert_eq!(
+            format_collected_agents_line(&sources, Language::Zh),
+            "已收集 agent: codex, antigravity"
+        );
+        assert_eq!(
+            format_collected_agents_line(&[], Language::Zh),
+            "已收集 agent: 无"
+        );
+
+        let filtered = filter_fetch_warnings(&[
+            String::from("Claude Code data directory not found: /tmp/.claude/projects"),
+            String::from("Antigravity data directory not found: /tmp/.gemini/antigravity"),
+            String::from("Failed to read Codex file /tmp/a.jsonl: boom"),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![String::from("Failed to read Codex file /tmp/a.jsonl: boom")]
         );
     }
 

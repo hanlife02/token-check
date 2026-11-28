@@ -277,6 +277,7 @@ fn usage_accounting(event: &UsageEvent) -> UsageAccounting {
         Source::OpenCode => UsageAccounting::CachedInputSeparate,
         Source::Pi => UsageAccounting::CachedInputSeparate,
         Source::KimiCode => UsageAccounting::CachedInputSeparate,
+        Source::Antigravity => UsageAccounting::CachedInputSeparate,
     }
 }
 

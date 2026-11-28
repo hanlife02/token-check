@@ -92,6 +92,7 @@ pub enum SourcePreference {
     Pi,
     #[serde(rename = "kimi")]
     KimiCode,
+    Antigravity,
 }
 
 impl SourcePreference {
@@ -103,6 +104,7 @@ impl SourcePreference {
             SourcePreference::OpenCode => "opencode",
             SourcePreference::Pi => "pi",
             SourcePreference::KimiCode => "kimi",
+            SourcePreference::Antigravity => "antigravity",
         }
     }
 
@@ -114,6 +116,7 @@ impl SourcePreference {
             "opencode" | "open-code" | "oc" | "o" => Some(SourcePreference::OpenCode),
             "pi" | "p" => Some(SourcePreference::Pi),
             "kimi" | "kimicode" | "kimi-code" | "kc" => Some(SourcePreference::KimiCode),
+            "antigravity" | "agy" | "ag" => Some(SourcePreference::Antigravity),
             _ => None,
         }
     }
@@ -272,6 +275,18 @@ mod tests {
         assert_eq!(
             SourcePreference::parse("kc"),
             Some(SourcePreference::KimiCode)
+        );
+        assert_eq!(
+            SourcePreference::parse("antigravity"),
+            Some(SourcePreference::Antigravity)
+        );
+        assert_eq!(
+            SourcePreference::parse("agy"),
+            Some(SourcePreference::Antigravity)
+        );
+        assert_eq!(
+            SourcePreference::parse("ag"),
+            Some(SourcePreference::Antigravity)
         );
         assert_eq!(SourcePreference::parse("bad"), None);
     }
