@@ -312,6 +312,10 @@ tkc obsidian \
 
 生成结果是单个 Dashboard Markdown 文件，按顺序包含 Summary、Recent Days、Top Models、Top Projects 和 Top Tools 五个 DataviewJS 区块，五个区块采用各不相同的可视化形式：Summary 采用 Hero 总览卡片、五格 KPI 网格与 **Agent 14 天迷你光滑折线（Sparkline）Bento 卡片**；Recent Days 组合 365 天用量热力图与 **双曲线光滑面积折线图（Total vs Cached，支持 `14D` / `30D` / `90D` 切换与悬停十字准线）**；Top Models 支持在 **桑基流向图（Agent → Model，默认）** 与 **棒棒糖图（Lollipop）** 之间一键切换；Top Projects 采用 **项目 Sparkline Bento 卡片网格**（每张卡含项目名、路径、用量与近 14 天光滑曲线）；Top Tools 采用 **Agent × Tool 气泡矩阵**（圆点大小随调用频次缩放，悬停显示精确调用数）。Dashboard 完整适配 Obsidian 明暗主题，年度热力图在窄窗口中可横向滚动。
 
+效果预览（使用模拟演示数据生成）：
+
+![Obsidian Token Usage Dashboard](assets/obsidian-dashboard-preview.png)
+
 每次运行 `tkc obsidian` 都会覆盖配置指定的 Dashboard 文件，但不会删除旧版本生成的相邻分块文件，避免移除用户可能手动修改过的笔记。Obsidian 侧需要安装并启用 Dataview 插件，同时打开 Dataview 的 JavaScript 查询功能。
 
 JSON 通常作为数据源使用，不需要直接在 Obsidian 中阅读。如果想让 Obsidian 文件列表显示 JSON，可以启用 `Files and links -> Detect all file extensions`。
