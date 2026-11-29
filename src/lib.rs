@@ -2763,14 +2763,13 @@ mod tests {
         }
         assert_eq!(markdown.matches("```dataviewjs").count(), 5);
         assert!(markdown.contains("TOTAL TOKENS CONSUMED"));
-        assert!(markdown.contains("BY AGENT"));
-        assert!(markdown.contains("LAST 14 DAYS"));
+        assert!(markdown.contains("BY AGENT · 14D SPARKLINE"));
         assert!(markdown.contains("const rangeStart = addDays(today, -364);"));
-        assert_eq!(
-            markdown.matches("function renderRankedBreakdown").count(),
-            3
-        );
-        assert_eq!(markdown.matches("share ribbon").count(), 3);
+        assert!(markdown.contains("function renderSpline"));
+        assert!(markdown.contains("function renderSankey"));
+        assert!(markdown.contains("function renderLollipop"));
+        assert!(markdown.contains("Top projects sparkline cards"));
+        assert!(markdown.contains("AGENT × TOOL MATRIX"));
         assert!(!markdown.contains("conic-gradient"));
         assert!(markdown.contains("const summaryGrid = appendElement"));
         assert!(!markdown.contains("title: details"));

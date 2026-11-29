@@ -4,7 +4,7 @@
 
 - crates.io 包名：`ethan-tkc`
 - 安装后命令：`tkc`、`tokencheck`
-- 当前版本：`1.4.1`
+- 当前版本：`1.5.0`
 - License：MIT
 
 当前版本优先读取本地日志和会话文件，只统计结构化元数据、token usage 和工具名；默认不会展示 prompt、回复正文、shell 命令参数、工具参数或文件快照内容。
@@ -310,7 +310,7 @@ tkc obsidian \
   --dashboard-file "/Users/you/Vault/2 - Docs/token-check/Token Usage Dashboard.md"
 ```
 
-生成结果是单个 Dashboard Markdown 文件，按顺序包含 Summary、Recent Days、Top Models、Top Projects 和 Top Tools 五个 DataviewJS 区块。Summary 采用 Hero 总览卡片（含总 token、缓存命中率、时间跨度、Token 构成堆叠条）、五格 KPI 统计网格和按 Agent 分布的横向比例条；Recent Days 展示 365 天用量热力图（含活跃天数、峰值、最长连续天数统计胶囊）以及近 14 天每日柱状趋势图；三个 Top 区块采用顶部**分段比例丝带**（GitHub 语言条风格）与**交互式排名列表**（带序号、Agent 彩色微标签、项目目录名高亮与路径弱化、相对比例进度条），展示前 8 项并将剩余项折叠为 `Other (N more)`，悬停丝带分段或排行行时会联动高亮并在顶部展示精确数值与占比。Dashboard 完整适配 Obsidian 明暗主题，年度热力图在窄窗口中可横向滚动。
+生成结果是单个 Dashboard Markdown 文件，按顺序包含 Summary、Recent Days、Top Models、Top Projects 和 Top Tools 五个 DataviewJS 区块，五个区块采用各不相同的可视化形式：Summary 采用 Hero 总览卡片、五格 KPI 网格与 **Agent 14 天迷你光滑折线（Sparkline）Bento 卡片**；Recent Days 组合 365 天用量热力图与 **双曲线光滑面积折线图（Total vs Cached，支持 `14D` / `30D` / `90D` 切换与悬停十字准线）**；Top Models 支持在 **桑基流向图（Agent → Model，默认）** 与 **棒棒糖图（Lollipop）** 之间一键切换；Top Projects 采用 **项目 Sparkline Bento 卡片网格**（每张卡含项目名、路径、用量与近 14 天光滑曲线）；Top Tools 采用 **Agent × Tool 气泡矩阵**（圆点大小随调用频次缩放，悬停显示精确调用数）。Dashboard 完整适配 Obsidian 明暗主题，年度热力图在窄窗口中可横向滚动。
 
 每次运行 `tkc obsidian` 都会覆盖配置指定的 Dashboard 文件，但不会删除旧版本生成的相邻分块文件，避免移除用户可能手动修改过的笔记。Obsidian 侧需要安装并启用 Dataview 插件，同时打开 Dataview 的 JavaScript 查询功能。
 

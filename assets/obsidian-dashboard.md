@@ -81,6 +81,58 @@ function modelKey(item = {}) {
   return `${source}/${model}`;
 }
 
+function localDateString(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function addDays(date, amount) {
+  const next = new Date(date);
+  next.setDate(next.getDate() + amount);
+  return next;
+}
+
+function smoothPath(points) {
+  if (points.length < 2) return "";
+  let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
+function sparklineSvg(values, color, gradId) {
+  const w = 160;
+  const h = 36;
+  const pad = 4;
+  const max = Math.max(...values, 1);
+  const pts = values.map((v, i) => [
+    pad + (i / Math.max(values.length - 1, 1)) * (w - pad * 2),
+    h - pad - (v / max) * (h - pad * 2),
+  ]);
+  const line = smoothPath(pts);
+  const area = `${line} L ${pts[pts.length - 1][0].toFixed(1)} ${h} L ${pts[0][0].toFixed(1)} ${h} Z`;
+  const last = pts[pts.length - 1];
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:36px;display:block;overflow:visible">
+    <defs>
+      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${color}" stop-opacity="0.28" />
+        <stop offset="100%" stop-color="${color}" stop-opacity="0" />
+      </linearGradient>
+    </defs>
+    <path d="${area}" fill="url(#${gradId})" />
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" />
+    <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.8" fill="${color}" />
+  </svg>`;
+}
+
 const SOURCE_META = {
   claude: { label: "Claude Code", dark: "#f0a060", light: "#d97736" },
   codex: { label: "Codex", dark: "#58a6ff", light: "#2563eb" },
@@ -98,12 +150,15 @@ try {
   const toolEvents = data.tool_events ?? [];
   const dark = document.body.classList.contains("theme-dark");
 
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const recent14Keys = [];
+  for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
+
   let totalTokens = 0;
   let inputTokens = 0;
   let cachedTokens = 0;
   let cacheWriteTokens = 0;
-  let outputTokens = 0;
-  let reasoningTokens = 0;
 
   const activeDates = new Set();
   const agentMap = new Map();
@@ -115,15 +170,15 @@ try {
     inputTokens += u.input ?? 0;
     cachedTokens += u.cached_input ?? 0;
     cacheWriteTokens += u.cache_creation_input ?? 0;
-    outputTokens += u.output ?? 0;
-    reasoningTokens += u.reasoning_output ?? 0;
     if (event.date && event.date !== "unknown") activeDates.add(event.date);
 
     const src = String(event.source ?? "unknown").toLowerCase();
-    const entry = agentMap.get(src) ?? { tokens: 0, events: 0, sessions: new Set() };
+    const entry = agentMap.get(src) ?? { tokens: 0, sessions: new Set(), byDay: new Map() };
     entry.tokens += t;
-    entry.events += 1;
     if (event.session_id) entry.sessions.add(event.session_id);
+    if (event.date && event.date !== "unknown") {
+      entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+    }
     agentMap.set(src, entry);
   }
 
@@ -230,7 +285,7 @@ try {
     },
   });
   appendElement(heroValueRow, "div", compact(totalTokens), {
-    attrs: { title: number.format(totalTokens) },
+    attrs: { "aria-label": `${number.format(totalTokens)} tokens` },
     style: {
       color: "var(--text-normal)",
       fontSize: "2.45rem",
@@ -248,72 +303,6 @@ try {
       fontVariantNumeric: "tabular-nums",
     },
   });
-
-  // Token Composition Stacked Bar
-  const compositionItems = [
-    { label: "Cached", value: cachedTokens, color: dark ? "#56d364" : "#16a34a" },
-    { label: "Input", value: inputTokens, color: dark ? "#58a6ff" : "#2563eb" },
-    { label: "Cache Write", value: cacheWriteTokens, color: dark ? "#f2cc60" : "#d97706" },
-    { label: "Output", value: outputTokens, color: dark ? "#c084fc" : "#9333ea" },
-    { label: "Reasoning", value: reasoningTokens, color: dark ? "#ff7b72" : "#e11d48" },
-  ].filter((item) => item.value > 0);
-
-  const compTotal = compositionItems.reduce((sum, item) => sum + item.value, 0);
-  if (compTotal > 0) {
-    const barTrack = appendElement(hero, "div", "", {
-      attrs: { role: "img", "aria-label": "Token composition breakdown" },
-      style: {
-        display: "flex",
-        gap: "2px",
-        width: "100%",
-        height: "9px",
-        marginTop: "1rem",
-        borderRadius: "999px",
-        overflow: "hidden",
-        background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)",
-      },
-    });
-    compositionItems.forEach((item) => {
-      const sharePct = (item.value / compTotal) * 100;
-      appendElement(barTrack, "div", "", {
-        attrs: { title: `${item.label}: ${compact(item.value)} (${percentage(item.value, compTotal)})` },
-        style: {
-          width: `${Math.max(sharePct, 0.8)}%`,
-          height: "100%",
-          background: item.color,
-        },
-      });
-    });
-
-    const compLegend = appendElement(hero, "div", "", {
-      style: {
-        display: "flex",
-        flexWrap: "wrap",
-        gap: "0.45rem 1rem",
-        marginTop: "0.65rem",
-      },
-    });
-    compositionItems.forEach((item) => {
-      const chip = appendElement(compLegend, "div", "", {
-        style: {
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "0.35rem",
-          fontSize: "0.74rem",
-          fontVariantNumeric: "tabular-nums",
-        },
-      });
-      appendElement(chip, "span", "", {
-        style: { width: "8px", height: "8px", borderRadius: "50%", background: item.color },
-      });
-      appendElement(chip, "span", item.label, {
-        style: { color: "var(--text-muted)", fontWeight: "500" },
-      });
-      appendElement(chip, "span", `${compact(item.value)} (${percentage(item.value, compTotal)})`, {
-        style: { color: "var(--text-normal)", fontWeight: "600" },
-      });
-    });
-  }
 
   // KPI Grid
   const summaryGrid = appendElement(summary, "div", "", {
@@ -368,99 +357,93 @@ try {
     });
   });
 
-  // Agent Breakdown Card
+  // S1: Agent Sparkline Bento Cards
   const rankedAgents = [...agentMap.entries()]
     .filter(([, info]) => info.tokens > 0)
     .sort((a, b) => b[1].tokens - a[1].tokens);
 
   if (rankedAgents.length > 0) {
-    const agentCard = appendElement(summary, "div", "", {
-      style: {
-        padding: "0.95rem 1.1rem",
-        borderRadius: "12px",
-        border: `1px solid ${border}`,
-        background: "var(--background-primary)",
-      },
+    const agentWrap = appendElement(summary, "div", "", {
+      style: { display: "flex", flexDirection: "column", gap: "0.55rem" },
     });
-    appendElement(agentCard, "div", "BY AGENT", {
+    appendElement(agentWrap, "div", "BY AGENT · 14D SPARKLINE", {
       style: {
-        marginBottom: "0.65rem",
         color: "var(--text-muted)",
         fontSize: "0.7rem",
         fontWeight: "700",
         letterSpacing: "0.08em",
       },
     });
-
-    const agentList = appendElement(agentCard, "div", "", {
-      style: { display: "flex", flexDirection: "column", gap: "0.6rem" },
+    const agentGrid = appendElement(agentWrap, "div", "", {
+      style: {
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
+        gap: "0.65rem",
+      },
     });
 
-    rankedAgents.forEach(([source, info]) => {
+    rankedAgents.forEach(([source, info], idx) => {
       const meta = SOURCE_META[source] ?? { label: source, dark: "#8b949e", light: "#64748b" };
       const accent = dark ? meta.dark : meta.light;
-      const pct = totalTokens > 0 ? (info.tokens / totalTokens) * 100 : 0;
+      const sparkVals = recent14Keys.map((k) => info.byDay.get(k) ?? 0);
 
-      const row = appendElement(agentList, "div", "", {
-        style: { display: "flex", flexDirection: "column", gap: "0.28rem" },
-      });
-      const rowHead = appendElement(row, "div", "", {
+      const card = appendElement(agentGrid, "div", "", {
         style: {
+          padding: "0.9rem 1rem 0.75rem",
+          borderRadius: "12px",
+          border: `1px solid ${border}`,
+          background: "var(--background-primary)",
           display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "0.5rem",
+          flexDirection: "column",
+          gap: "0.45rem",
         },
       });
-      const left = appendElement(rowHead, "div", "", {
-        style: { display: "inline-flex", alignItems: "center", gap: "0.45rem", minWidth: "0" },
+      const head = appendElement(card, "div", "", {
+        style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" },
       });
-      appendElement(left, "span", "", {
+      const nameWrap = appendElement(head, "div", "", {
+        style: { display: "inline-flex", alignItems: "center", gap: "0.4rem", minWidth: "0" },
+      });
+      appendElement(nameWrap, "span", "", {
         style: { width: "9px", height: "9px", borderRadius: "3px", background: accent, flexShrink: "0" },
       });
-      appendElement(left, "span", meta.label, {
-        style: { color: "var(--text-normal)", fontSize: "0.82rem", fontWeight: "650" },
+      appendElement(nameWrap, "span", meta.label, {
+        style: { color: "var(--text-normal)", fontSize: "0.84rem", fontWeight: "650" },
       });
-      appendElement(left, "span", `${info.sessions.size} sessions`, {
-        style: {
-          color: "var(--text-faint)",
-          fontSize: "0.72rem",
-          fontVariantNumeric: "tabular-nums",
-        },
-      });
-
-      appendElement(rowHead, "div", `${compact(info.tokens)} · ${percentage(info.tokens, totalTokens)}`, {
+      appendElement(head, "span", percentage(info.tokens, totalTokens), {
         style: {
           color: "var(--text-muted)",
-          fontSize: "0.78rem",
-          fontWeight: "600",
+          fontSize: "0.72rem",
+          fontFamily: "var(--font-monospace)",
           fontVariantNumeric: "tabular-nums",
-          whiteSpace: "nowrap",
         },
       });
 
-      const track = appendElement(row, "div", "", {
+      const mid = appendElement(card, "div", "", {
+        style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.5rem" },
+      });
+      appendElement(mid, "span", compact(info.tokens), {
         style: {
-          width: "100%",
-          height: "6px",
-          borderRadius: "999px",
-          overflow: "hidden",
-          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)",
+          color: "var(--text-normal)",
+          fontSize: "1.18rem",
+          fontWeight: "750",
+          fontVariantNumeric: "tabular-nums",
         },
       });
-      appendElement(track, "div", "", {
+      appendElement(mid, "span", `${number.format(info.sessions.size)} sessions`, {
         style: {
-          width: `${Math.max(pct, 1.2)}%`,
-          height: "100%",
-          borderRadius: "999px",
-          background: accent,
+          color: "var(--text-faint)",
+          fontSize: "0.7rem",
+          fontVariantNumeric: "tabular-nums",
         },
       });
+
+      const sparkBox = appendElement(card, "div", "", { style: { marginTop: "0.15rem" } });
+      sparkBox.innerHTML = sparklineSvg(sparkVals, accent, `tkc-ag-sp-${idx}`);
     });
   }
 
   appendElement(summary, "div", `Snapshot · ${displayPath(snapshotPath)}`, {
-    attrs: { title: displayPath(snapshotPath) },
     style: {
       overflow: "hidden",
       color: "var(--text-faint)",
@@ -506,10 +489,7 @@ function appendElement(parent, tag, text = "", options = {}) {
 }
 
 function localDateString(date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
 function addDays(date, amount) {
@@ -523,15 +503,34 @@ function percentile(sortedValues, ratio) {
   return sortedValues[Math.min(sortedValues.length - 1, Math.floor((sortedValues.length - 1) * ratio))];
 }
 
+function smoothPath(points) {
+  if (points.length < 2) return "";
+  let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
 try {
   const raw = await app.vault.adapter.read(snapshotPath);
   const data = JSON.parse(raw);
   const dailyTokens = new Map();
+  const dailyCached = new Map();
   const dailySessions = new Map();
 
   for (const event of data.usage_events ?? []) {
     if (!event.date || event.date === "unknown") continue;
     dailyTokens.set(event.date, (dailyTokens.get(event.date) ?? 0) + tokenTotal(event.usage));
+    dailyCached.set(event.date, (dailyCached.get(event.date) ?? 0) + (event.usage?.cached_input ?? 0));
   }
 
   for (const session of data.sessions ?? []) {
@@ -559,6 +558,7 @@ try {
         key,
         inRange,
         tokens: inRange ? (dailyTokens.get(key) ?? 0) : 0,
+        cached: inRange ? (dailyCached.get(key) ?? 0) : 0,
         sessions: inRange ? (dailySessions.get(key)?.size ?? 0) : 0,
       });
     }
@@ -598,9 +598,12 @@ try {
     const colors = dark
       ? ["#161b22", "#0e4429", "#006d32", "#26a641", "#39d353"]
       : ["#ebedf0", "#9be9a8", "#40c463", "#30a14e", "#216e39"];
+    const totalLineColor = dark ? "#58a6ff" : "#2563eb";
+    const cachedLineColor = dark ? "#56d364" : "#16a34a";
     const mutedCell = dark ? "#0d1117" : "#f6f8fa";
     const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
     const cellBorder = dark ? "rgba(255, 255, 255, 0.05)" : "rgba(27, 31, 35, 0.06)";
+    const pillBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)";
     const cellSize = 11;
     const gap = 3;
     const weekWidth = cellSize + gap;
@@ -640,11 +643,7 @@ try {
       `${rangeStart.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })} – ${today.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`,
       {
         attrs: { "aria-label": "Heatmap date range" },
-        style: {
-          color: "var(--text-normal)",
-          fontSize: "0.84rem",
-          fontWeight: "650",
-        },
+        style: { color: "var(--text-normal)", fontSize: "0.84rem", fontWeight: "650" },
       }
     );
 
@@ -665,7 +664,7 @@ try {
           fontWeight: "600",
           fontVariantNumeric: "tabular-nums",
           color: "var(--text-muted)",
-          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
+          background: pillBg,
         },
       });
     });
@@ -771,9 +770,9 @@ try {
 
     for (const cell of cells) {
       const level = levelFor(cell.tokens);
-      const details = detailsFor(cell);
+      const cellDetails = detailsFor(cell);
       const cellElement = appendElement(grid, "span", "", {
-        attrs: { "aria-label": details },
+        attrs: { "aria-label": cellDetails },
         style: {
           width: `${cellSize}px`,
           height: `${cellSize}px`,
@@ -782,7 +781,7 @@ try {
           border: `1px solid ${cellBorder}`,
           background: cell.inRange ? colors[level] : mutedCell,
           cursor: "default",
-          transition: "transform 100ms ease, outline-color 100ms ease",
+          transition: "transform 100ms ease",
         },
       });
       cellElement.addEventListener("mouseenter", () => {
@@ -817,93 +816,187 @@ try {
     }));
     appendElement(legend, "span", "More", { style: { marginLeft: "2px" } });
 
-    // Recent 14-day bar trend
-    const recent14 = inRangeCells.slice(-14);
-    const max14 = Math.max(...recent14.map((c) => c.tokens), 0);
-    if (max14 > 0) {
-      const trendWrap = appendElement(section, "div", "", {
-        style: {
-          marginTop: "1rem",
-          paddingTop: "0.9rem",
-          borderTop: `1px solid ${borderColor}`,
-        },
+    // D2: Dual Smooth Spline Area Chart (Total vs Cached) with 14D / 30D / 90D toggle
+    const trendWrap = appendElement(section, "div", "", {
+      style: {
+        marginTop: "1rem",
+        paddingTop: "0.95rem",
+        borderTop: `1px solid ${borderColor}`,
+      },
+    });
+
+    const trendTop = appendElement(trendWrap, "div", "", {
+      style: {
+        display: "flex",
+        flexWrap: "wrap",
+        justifyContent: "space-between",
+        alignItems: "center",
+        gap: "0.5rem",
+        marginBottom: "0.55rem",
+      },
+    });
+
+    const legendGroup = appendElement(trendTop, "div", "", {
+      style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.85rem", fontSize: "0.74rem" },
+    });
+    [
+      ["Total", totalLineColor],
+      ["Cached", cachedLineColor],
+    ].forEach(([name, col]) => {
+      const item = appendElement(legendGroup, "span", "", {
+        style: { display: "inline-flex", alignItems: "center", gap: "0.35rem", color: "var(--text-muted)", fontWeight: "600" },
       });
-      const trendHead = appendElement(trendWrap, "div", "", {
-        style: {
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: "0.55rem",
-        },
+      appendElement(item, "span", "", {
+        style: { width: "8px", height: "8px", borderRadius: "50%", background: col },
       });
-      appendElement(trendHead, "span", "LAST 14 DAYS", {
-        style: {
-          color: "var(--text-muted)",
-          fontSize: "0.68rem",
-          fontWeight: "700",
-          letterSpacing: "0.08em",
-        },
-      });
-      const trendTotal = recent14.reduce((s, c) => s + c.tokens, 0);
-      const trendHover = appendElement(trendHead, "span", `14d total · ${compact(trendTotal)} tokens`, {
-        style: {
-          color: "var(--text-muted)",
-          fontSize: "0.74rem",
-          fontVariantNumeric: "tabular-nums",
-        },
+      appendElement(item, "span", name);
+    });
+
+    const rightCtrl = appendElement(trendTop, "div", "", {
+      style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.65rem" },
+    });
+    const trendReadout = appendElement(rightCtrl, "span", "", {
+      attrs: { "aria-live": "polite" },
+      style: {
+        color: "var(--text-muted)",
+        fontSize: "0.74rem",
+        fontFamily: "var(--font-monospace)",
+        fontVariantNumeric: "tabular-nums",
+      },
+    });
+    const rangeBar = appendElement(rightCtrl, "div", "", {
+      style: {
+        display: "inline-flex",
+        gap: "2px",
+        padding: "2px",
+        borderRadius: "8px",
+        border: `1px solid ${borderColor}`,
+        background: "var(--background-secondary)",
+      },
+    });
+
+    const chartHost = appendElement(trendWrap, "div", "", { style: { width: "100%" } });
+    let activeDaysWindow = 14;
+    const rangeButtons = [];
+
+    function renderSpline(windowDays) {
+      activeDaysWindow = windowDays;
+      rangeButtons.forEach(({ btn, days }) => {
+        const isActive = days === windowDays;
+        btn.style.background = isActive ? totalLineColor : "transparent";
+        btn.style.color = isActive ? "#ffffff" : "var(--text-muted)";
       });
 
-      const bars = appendElement(trendWrap, "div", "", {
-        style: {
-          display: "grid",
-          gridTemplateColumns: `repeat(${recent14.length}, minmax(0, 1fr))`,
-          gap: "5px",
-          alignItems: "end",
-          height: "68px",
-        },
+      const slice = inRangeCells.slice(-windowDays);
+      const maxVal = Math.max(...slice.map((c) => c.tokens), 1);
+      const sumVal = slice.reduce((s, c) => s + c.tokens, 0);
+      const cachedSum = slice.reduce((s, c) => s + c.cached, 0);
+      const defaultSummary = `${windowDays}D · Total ${compact(sumVal)} · Cached ${compact(cachedSum)}`;
+      trendReadout.textContent = defaultSummary;
+
+      const W = 760, H = 195, padL = 46, padR = 14, padT = 16, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const ptsTotal = slice.map((c, i) => [
+        padL + (i / Math.max(slice.length - 1, 1)) * plotW,
+        padT + plotH - (c.tokens / maxVal) * plotH,
+      ]);
+      const ptsCached = slice.map((c, i) => [
+        padL + (i / Math.max(slice.length - 1, 1)) * plotW,
+        padT + plotH - (c.cached / maxVal) * plotH,
+      ]);
+
+      const totalPath = smoothPath(ptsTotal);
+      const totalArea = `${totalPath} L ${ptsTotal[ptsTotal.length - 1][0].toFixed(1)} ${padT + plotH} L ${ptsTotal[0][0].toFixed(1)} ${padT + plotH} Z`;
+      const cachedPath = smoothPath(ptsCached);
+      const cachedArea = `${cachedPath} L ${ptsCached[ptsCached.length - 1][0].toFixed(1)} ${padT + plotH} L ${ptsCached[0][0].toFixed(1)} ${padT + plotH} Z`;
+
+      const yTicks = [0, 0.5, 1].map((r) => {
+        const y = padT + plotH - r * plotH;
+        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${borderColor}" stroke-dasharray="3 4" />
+          <text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-faint)" font-size="10" font-family="var(--font-monospace)">${compact(Math.round(maxVal * r))}</text>`;
+      }).join("");
+
+      const xStep = Math.max(1, Math.floor(slice.length / 6));
+      const xTicks = slice.map((c, i) => {
+        if (i !== 0 && i !== slice.length - 1 && i % xStep !== 0) return "";
+        const label = `${c.date.getMonth() + 1}/${c.date.getDate()}`;
+        return `<text x="${ptsTotal[i][0].toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="var(--text-faint)" font-size="10" font-family="var(--font-monospace)">${label}</text>`;
+      }).join("");
+
+      chartHost.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;user-select:none">
+        <defs>
+          <linearGradient id="tkc-days-total" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${totalLineColor}" stop-opacity="0.30" />
+            <stop offset="100%" stop-color="${totalLineColor}" stop-opacity="0.0" />
+          </linearGradient>
+          <linearGradient id="tkc-days-cached" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${cachedLineColor}" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="${cachedLineColor}" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+        ${yTicks}
+        ${xTicks}
+        <path d="${totalArea}" fill="url(#tkc-days-total)" />
+        <path d="${totalPath}" fill="none" stroke="${totalLineColor}" stroke-width="2.4" stroke-linecap="round" />
+        <path d="${cachedArea}" fill="url(#tkc-days-cached)" />
+        <path d="${cachedPath}" fill="none" stroke="${cachedLineColor}" stroke-width="1.9" stroke-dasharray="5 4" stroke-linecap="round" />
+        <line data-role="cross" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-faint)" stroke-dasharray="3 3" opacity="0" />
+        <circle data-role="dot-total" cx="0" cy="0" r="4.5" fill="${totalLineColor}" stroke="var(--background-primary)" stroke-width="2" opacity="0" />
+        <circle data-role="dot-cached" cx="0" cy="0" r="3.8" fill="${cachedLineColor}" stroke="var(--background-primary)" stroke-width="2" opacity="0" />
+        <rect data-role="overlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" />
+      </svg>`;
+
+      const svg = chartHost.querySelector("svg");
+      const overlay = svg.querySelector('[data-role="overlay"]');
+      const cross = svg.querySelector('[data-role="cross"]');
+      const dotT = svg.querySelector('[data-role="dot-total"]');
+      const dotC = svg.querySelector('[data-role="dot-cached"]');
+
+      overlay.addEventListener("mousemove", (event) => {
+        const rect = svg.getBoundingClientRect();
+        const svgX = ((event.clientX - rect.left) / rect.width) * W;
+        const ratio = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+        const idx = Math.round(ratio * (slice.length - 1));
+        const c = slice[idx];
+        const [x, y] = ptsTotal[idx];
+        cross.setAttribute("x1", x);
+        cross.setAttribute("x2", x);
+        cross.setAttribute("opacity", "0.75");
+        dotT.setAttribute("cx", x);
+        dotT.setAttribute("cy", y);
+        dotT.setAttribute("opacity", "1");
+        dotC.setAttribute("cx", ptsCached[idx][0]);
+        dotC.setAttribute("cy", ptsCached[idx][1]);
+        dotC.setAttribute("opacity", "1");
+        trendReadout.textContent = `${c.key} · Total ${compact(c.tokens)} · Cached ${compact(c.cached)} · ${c.sessions} sess`;
       });
-      recent14.forEach((cell) => {
-        const col = appendElement(bars, "div", "", {
-          style: {
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            height: "100%",
-            gap: "4px",
-          },
-        });
-        const barH = cell.tokens > 0 ? Math.max(Math.round((cell.tokens / max14) * 48), 4) : 2;
-        const bar = appendElement(col, "div", "", {
-          attrs: { "aria-label": detailsFor(cell) },
-          style: {
-            width: "100%",
-            maxWidth: "24px",
-            height: `${barH}px`,
-            borderRadius: "4px 4px 2px 2px",
-            background: cell.tokens > 0 ? colors[levelFor(cell.tokens)] : (dark ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.06)"),
-            transition: "opacity 120ms ease",
-          },
-        });
-        const shortDay = `${cell.date.getMonth() + 1}/${cell.date.getDate()}`;
-        appendElement(col, "span", shortDay, {
-          style: {
-            color: "var(--text-faint)",
-            fontSize: "9px",
-            fontVariantNumeric: "tabular-nums",
-            whiteSpace: "nowrap",
-          },
-        });
-        col.addEventListener("mouseenter", () => {
-          bar.style.opacity = "0.82";
-          trendHover.textContent = detailsFor(cell);
-        });
-        col.addEventListener("mouseleave", () => {
-          bar.style.opacity = "1";
-          trendHover.textContent = `14d total · ${compact(trendTotal)} tokens`;
-        });
+      overlay.addEventListener("mouseleave", () => {
+        cross.setAttribute("opacity", "0");
+        dotT.setAttribute("opacity", "0");
+        dotC.setAttribute("opacity", "0");
+        trendReadout.textContent = defaultSummary;
       });
     }
+
+    [14, 30, 90].forEach((days) => {
+      const btn = appendElement(rangeBar, "button", `${days}D`, {
+        style: {
+          border: "none",
+          padding: "0.18rem 0.48rem",
+          borderRadius: "6px",
+          fontSize: "0.68rem",
+          fontFamily: "var(--font-monospace)",
+          fontWeight: "650",
+          cursor: "pointer",
+          transition: "background 120ms ease, color 120ms ease",
+        },
+      });
+      btn.addEventListener("click", () => renderSpline(days));
+      rangeButtons.push({ btn, days });
+    });
+
+    renderSpline(activeDaysWindow);
   }
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
@@ -914,7 +1007,6 @@ try {
 
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
-const maxVisibleRows = 8;
 
 function tokenTotal(usage = {}) {
   return usage.total || ((usage.input ?? 0) + (usage.cached_input ?? 0) + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0));
@@ -927,18 +1019,15 @@ function modelName(model = "") {
   return parts[parts.length - 1] ?? normalized;
 }
 
-function modelKey(item = {}) {
-  const source = String(item.source ?? "").trim();
-  const model = modelName(item.model);
-  if (!source || !model || model.includes("unknown")) return "";
-  return `${source}/${model}`;
-}
-
 function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
 
-const exactNumber = new Intl.NumberFormat("en-US");
+function percentage(value, total) {
+  if (!total || !value) return "0%";
+  const share = (value / total) * 100;
+  return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
+}
 
 function appendElement(parent, tag, text = "", options = {}) {
   const element = document.createElement(tag);
@@ -947,22 +1036,6 @@ function appendElement(parent, tag, text = "", options = {}) {
   Object.assign(element.style, options.style ?? {});
   parent.appendChild(element);
   return element;
-}
-
-function groupBy(items, keyFn, valueFn) {
-  const map = new Map();
-  for (const item of items) {
-    const key = keyFn(item);
-    if (!key || key.includes("unknown")) continue;
-    map.set(key, (map.get(key) ?? 0) + valueFn(item));
-  }
-  return [...map.entries()].sort((a, b) => b[1] - a[1]);
-}
-
-function percentage(value, total) {
-  if (!total || !value) return "0%";
-  const share = (value / total) * 100;
-  return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
 }
 
 const SOURCE_COLORS = {
@@ -974,331 +1047,328 @@ const SOURCE_COLORS = {
   antigravity: { dark: "#c084fc", light: "#9333ea" },
 };
 
-function renderRankedBreakdown(items, total, options) {
-  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
-  if (items.length === 0 || total <= 0) {
-    dv.paragraph(`No ${unit} data found.`);
-    return;
-  }
-
+try {
+  const raw = await app.vault.adapter.read(snapshotPath);
+  const data = JSON.parse(raw);
+  const dark = document.body.classList.contains("theme-dark");
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
-  const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
+  const trackBg = dark ? "rgba(255, 255, 255, 0.1)" : "rgba(15, 23, 42, 0.1)";
+  const pillBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)";
+  const accentBtn = dark ? "#58a6ff" : "#2563eb";
+  const palette = dark
+    ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
+    : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
 
-  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
-    label,
-    value,
-    isOther: false,
-    color: palette[index % palette.length],
-  }));
-  const rest = items.slice(maxVisibleRows);
-  if (rest.length > 0) {
-    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
-    visible.push({
-      label: `Other (${rest.length} more)`,
-      value: otherValue,
-      isOther: true,
-      color: otherColor,
-    });
+  const pairMap = new Map();
+  for (const event of data.usage_events ?? []) {
+    const src = String(event.source ?? "").trim().toLowerCase();
+    const model = modelName(event.model);
+    if (!src || !model || model.includes("unknown")) continue;
+    const key = `${src}::${model}`;
+    pairMap.set(key, (pairMap.get(key) ?? 0) + tokenTotal(event.usage));
   }
 
-  const maxValue = Math.max(...visible.map((row) => row.value), 1);
+  const allItems = [...pairMap.entries()]
+    .map(([key, tokens]) => {
+      const [source, model] = key.split("::");
+      return { source, model, tokens };
+    })
+    .filter((item) => item.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens);
 
-  const card = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
-    style: {
-      width: "100%",
-      maxWidth: "100%",
-      boxSizing: "border-box",
-      margin: "0.5rem 0 1.5rem",
-      padding: "1.1rem 1.2rem 1rem",
-      borderRadius: "12px",
-      border: `1px solid ${borderColor}`,
-      background: "var(--background-primary)",
-    },
-  });
+  const total = allItems.reduce((sum, item) => sum + item.tokens, 0);
+  if (allItems.length === 0 || total <= 0) {
+    dv.paragraph("No model usage data found.");
+  } else {
+    const colorOfSource = (src, idx) => {
+      const tone = SOURCE_COLORS[src];
+      return tone ? (dark ? tone.dark : tone.light) : palette[idx % palette.length];
+    };
 
-  // Header
-  const header = appendElement(card, "div", "", {
-    style: {
-      display: "flex",
-      flexWrap: "wrap",
-      justifyContent: "space-between",
-      alignItems: "center",
-      gap: "0.5rem",
-      marginBottom: "0.75rem",
-    },
-  });
-  const headerLeft = appendElement(header, "div", "", {
-    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
-  });
-  appendElement(headerLeft, "span", title, {
-    style: {
-      color: "var(--text-muted)",
-      fontSize: "0.7rem",
-      fontWeight: "700",
-      letterSpacing: "0.08em",
-    },
-  });
-  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
-    style: {
-      padding: "0.14rem 0.5rem",
-      borderRadius: "999px",
-      fontSize: "0.68rem",
-      fontWeight: "600",
-      fontVariantNumeric: "tabular-nums",
-      color: "var(--text-muted)",
-      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-    },
-  });
-
-  const defaultReadout = `${compact(total)} ${unit}`;
-  const readout = appendElement(header, "div", defaultReadout, {
-    attrs: { "aria-live": "polite" },
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "0.8rem",
-      fontWeight: "650",
-      fontVariantNumeric: "tabular-nums",
-    },
-  });
-
-  // Segmented Proportion Ribbon
-  const ribbon = appendElement(card, "div", "", {
-    attrs: { role: "img", "aria-label": `${title} share ribbon` },
-    style: {
-      display: "flex",
-      gap: "2px",
-      width: "100%",
-      height: "10px",
-      borderRadius: "999px",
-      overflow: "hidden",
-      background: trackBg,
-      marginBottom: "0.95rem",
-    },
-  });
-
-  const segEls = [];
-  const rowEls = [];
-  const setActive = (activeIdx) => {
-    segEls.forEach((el, idx) => {
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
-    });
-    rowEls.forEach((el, idx) => {
-      el.style.background = activeIdx === idx ? hoverBg : "transparent";
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
-    });
-    if (activeIdx === null) {
-      readout.textContent = defaultReadout;
-    } else {
-      const item = visible[activeIdx];
-      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
-    }
-  };
-
-  visible.forEach((item, idx) => {
-    const sharePct = (item.value / total) * 100;
-    const seg = appendElement(ribbon, "div", "", {
-      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
+    const card = appendElement(dv.container, "div", "", {
+      attrs: { role: "group", "aria-label": "Top models distribution" },
       style: {
-        width: `${Math.max(sharePct, 0.8)}%`,
-        height: "100%",
-        background: item.color,
-        transition: "opacity 120ms ease",
-        cursor: "default",
-      },
-    });
-    seg.addEventListener("mouseenter", () => setActive(idx));
-    seg.addEventListener("mouseleave", () => setActive(null));
-    segEls.push(seg);
-  });
-
-  // Ranked Rows
-  const list = appendElement(card, "div", "", {
-    attrs: { role: "list", "aria-label": `${title} ranking` },
-    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
-  });
-
-  visible.forEach((item, idx) => {
-    const share = percentage(item.value, total);
-    const relPct = (item.value / maxValue) * 100;
-    const parsed = parseLabel(item.label, item.isOther);
-
-    const row = appendElement(list, "div", "", {
-      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
-      style: {
-        display: "flex",
-        flexDirection: "column",
-        gap: "0.3rem",
-        padding: "0.45rem 0.55rem",
-        borderRadius: "8px",
-        transition: "background 120ms ease, opacity 120ms ease",
+        width: "100%",
+        boxSizing: "border-box",
+        margin: "0.5rem 0 1.5rem",
+        padding: "1.1rem 1.2rem 1rem",
+        borderRadius: "12px",
+        border: `1px solid ${borderColor}`,
+        background: "var(--background-primary)",
       },
     });
 
-    const top = appendElement(row, "div", "", {
+    const header = appendElement(card, "div", "", {
       style: {
         display: "flex",
-        alignItems: "center",
+        flexWrap: "wrap",
         justifyContent: "space-between",
-        gap: "0.6rem",
-        minWidth: "0",
-      },
-    });
-
-    const left = appendElement(top, "div", "", {
-      style: {
-        display: "flex",
         alignItems: "center",
-        gap: "0.45rem",
-        minWidth: "0",
-        flex: "1 1 auto",
+        gap: "0.5rem",
+        marginBottom: "0.85rem",
       },
     });
-
-    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
+    const leftHead = appendElement(header, "div", "", {
+      style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
+    });
+    appendElement(leftHead, "span", "AGENT → MODEL", {
+      style: { color: "var(--text-muted)", fontSize: "0.7rem", fontWeight: "700", letterSpacing: "0.08em" },
+    });
+    const readout = appendElement(leftHead, "span", `Total ${compact(total)} · ${allItems.length} models`, {
+      attrs: { "aria-live": "polite" },
       style: {
-        width: "1.3rem",
-        flexShrink: "0",
-        color: "var(--text-faint)",
-        fontSize: "0.7rem",
+        color: "var(--text-normal)",
+        fontSize: "0.75rem",
         fontFamily: "var(--font-monospace)",
         fontVariantNumeric: "tabular-nums",
       },
     });
 
-    appendElement(left, "span", "", {
-      style: {
-        width: "8px",
-        height: "8px",
-        borderRadius: "2px",
-        background: item.color,
-        flexShrink: "0",
-      },
-    });
-
-    if (parsed.badge) {
-      const badgeTone = SOURCE_COLORS[parsed.badge.toLowerCase()];
-      const badgeColor = badgeTone ? (dark ? badgeTone.dark : badgeTone.light) : item.color;
-      appendElement(left, "span", parsed.badge, {
-        style: {
-          padding: "0.08rem 0.42rem",
-          borderRadius: "5px",
-          fontSize: "0.66rem",
-          fontWeight: "650",
-          letterSpacing: "0.02em",
-          flexShrink: "0",
-          color: badgeColor,
-          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-        },
-      });
-    }
-
-    appendElement(left, "span", parsed.primary, {
-      style: {
-        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
-        fontSize: "0.82rem",
-        fontWeight: item.isOther ? "500" : "600",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-        minWidth: "0",
-      },
-    });
-
-    if (parsed.secondary) {
-      appendElement(left, "span", parsed.secondary, {
-        style: {
-          color: "var(--text-faint)",
-          fontSize: "0.72rem",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          minWidth: "0",
-        },
-      });
-    }
-
-    const right = appendElement(top, "div", "", {
+    const switcher = appendElement(header, "div", "", {
       style: {
         display: "inline-flex",
-        alignItems: "baseline",
-        gap: "0.45rem",
-        flexShrink: "0",
-        fontVariantNumeric: "tabular-nums",
-        whiteSpace: "nowrap",
-      },
-    });
-    appendElement(right, "span", compact(item.value), {
-      style: {
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "650",
-      },
-    });
-    appendElement(right, "span", share, {
-      style: {
-        minWidth: "2.8rem",
-        textAlign: "right",
-        color: "var(--text-muted)",
-        fontSize: "0.72rem",
+        gap: "2px",
+        padding: "2px",
+        borderRadius: "8px",
+        border: `1px solid ${borderColor}`,
+        background: "var(--background-secondary)",
       },
     });
 
-    const barRow = appendElement(row, "div", "", {
-      style: {
-        display: "flex",
-        alignItems: "center",
-        paddingLeft: "1.75rem",
-      },
-    });
-    const track = appendElement(barRow, "div", "", {
-      style: {
-        width: "100%",
-        height: "4px",
-        borderRadius: "999px",
-        overflow: "hidden",
-        background: trackBg,
-      },
-    });
-    appendElement(track, "div", "", {
-      style: {
-        width: `${Math.max(relPct, 1.5)}%`,
-        height: "100%",
-        borderRadius: "999px",
-        background: item.color,
-      },
+    const body = appendElement(card, "div", "", { style: { width: "100%" } });
+    const modeButtons = [];
+    let activeMode = "sankey";
+
+    function renderSankey() {
+      const topLimit = 8;
+      const shown = allItems.slice(0, topLimit);
+      const rest = allItems.slice(topLimit);
+      const items = [...shown];
+      if (rest.length > 0) {
+        const bySrc = new Map();
+        for (const r of rest) bySrc.set(r.source, (bySrc.get(r.source) ?? 0) + r.tokens);
+        for (const [src, tokens] of bySrc.entries()) {
+          items.push({ source: src, model: `Other (${rest.length})`, tokens, isOther: true });
+        }
+      }
+
+      // Group right nodes by model name
+      const modelOrder = [];
+      const modelMap = new Map();
+      items.forEach((it, idx) => {
+        const mKey = it.model;
+        if (!modelMap.has(mKey)) {
+          const obj = { model: mKey, tokens: 0, color: it.isOther ? (dark ? "#6e7681" : "#94a3b8") : palette[idx % palette.length] };
+          modelMap.set(mKey, obj);
+          modelOrder.push(obj);
+        }
+        modelMap.get(mKey).tokens += it.tokens;
+      });
+      modelOrder.sort((a, b) => b.tokens - a.tokens);
+
+      const agentOrder = [];
+      const agentMap = new Map();
+      items.forEach((it, idx) => {
+        if (!agentMap.has(it.source)) {
+          const obj = { source: it.source, tokens: 0, color: colorOfSource(it.source, idx) };
+          agentMap.set(it.source, obj);
+          agentOrder.push(obj);
+        }
+        agentMap.get(it.source).tokens += it.tokens;
+      });
+      agentOrder.sort((a, b) => b.tokens - a.tokens);
+
+      const W = 760;
+      const rowCount = Math.max(agentOrder.length, modelOrder.length);
+      const H = Math.max(210, rowCount * 34 + 24);
+      const nodeW = 14;
+      const leftX = 112;
+      const rightX = 510;
+      const gap = 10;
+
+      const usableL = H - 24 - gap * Math.max(agentOrder.length - 1, 0);
+      let ly = 12;
+      agentOrder.forEach((a) => {
+        a.h = Math.max(14, (a.tokens / total) * usableL);
+        a.y = ly;
+        a.cursor = ly;
+        ly += a.h + gap;
+      });
+
+      const usableR = H - 24 - gap * Math.max(modelOrder.length - 1, 0);
+      let ry = 12;
+      modelOrder.forEach((m) => {
+        m.h = Math.max(14, (m.tokens / total) * usableR);
+        m.y = ry;
+        m.cursor = ry;
+        ry += m.h + gap;
+      });
+
+      const links = items.map((it, idx) => {
+        const a = agentMap.get(it.source);
+        const m = modelMap.get(it.model);
+        const lhA = Math.max(3, (it.tokens / a.tokens) * a.h);
+        const lhM = Math.max(3, (it.tokens / m.tokens) * m.h);
+        const y1 = a.cursor + lhA / 2;
+        const y2 = m.cursor + lhM / 2;
+        a.cursor += lhA;
+        m.cursor += lhM;
+        const x1 = leftX + nodeW;
+        const x2 = rightX;
+        const mid = (x1 + x2) / 2;
+        const sw = Math.max(2.5, Math.min(lhA, lhM));
+        return { it, idx, color: a.color, d: `M ${x1} ${y1.toFixed(1)} C ${mid} ${y1.toFixed(1)}, ${mid} ${y2.toFixed(1)}, ${x2} ${y2.toFixed(1)}`, sw };
+      });
+
+      const linksSvg = links.map((l) =>
+        `<path data-link="${l.idx}" d="${l.d}" fill="none" stroke="${l.color}" stroke-width="${l.sw.toFixed(1)}" stroke-opacity="0.34" style="transition:stroke-opacity 140ms ease;cursor:pointer" />`
+      ).join("");
+
+      const leftSvg = agentOrder.map((a) => `
+        <rect x="${leftX}" y="${a.y.toFixed(1)}" width="${nodeW}" height="${a.h.toFixed(1)}" rx="4" fill="${a.color}" />
+        <text x="${leftX - 9}" y="${(a.y + a.h / 2 - 1.5).toFixed(1)}" text-anchor="end" fill="var(--text-normal)" font-size="11.5" font-weight="650">${a.source}</text>
+        <text x="${leftX - 9}" y="${(a.y + a.h / 2 + 11.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-monospace)">${compact(a.tokens)}</text>`).join("");
+
+      const rightSvg = modelOrder.map((m) => {
+        const shortName = m.model.length > 26 ? `${m.model.slice(0, 24)}…` : m.model;
+        return `
+        <rect x="${rightX}" y="${m.y.toFixed(1)}" width="${nodeW}" height="${m.h.toFixed(1)}" rx="4" fill="${m.color}" />
+        <text x="${rightX + nodeW + 9}" y="${(m.y + m.h / 2 - 1.5).toFixed(1)}" fill="var(--text-normal)" font-size="11.5" font-weight="650">${shortName}</text>
+        <text x="${rightX + nodeW + 9}" y="${(m.y + m.h / 2 + 11.5).toFixed(1)}" fill="var(--text-muted)" font-size="10" font-family="var(--font-monospace)">${compact(m.tokens)} · ${percentage(m.tokens, total)}</text>`;
+      }).join("");
+
+      body.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">${linksSvg}${leftSvg}${rightSvg}</svg>`;
+      const pathEls = body.querySelectorAll("[data-link]");
+      const defaultText = `Total ${compact(total)} · ${allItems.length} models`;
+      pathEls.forEach((p) => {
+        p.addEventListener("mouseenter", () => {
+          const idx = Number(p.dataset.link);
+          const item = links[idx].it;
+          pathEls.forEach((other, j) => other.setAttribute("stroke-opacity", j === idx ? "0.8" : "0.1"));
+          readout.textContent = `${item.source} → ${item.model} · ${compact(item.tokens)} (${percentage(item.tokens, total)})`;
+        });
+        p.addEventListener("mouseleave", () => {
+          pathEls.forEach((other) => other.setAttribute("stroke-opacity", "0.34"));
+          readout.textContent = defaultText;
+        });
+      });
+    }
+
+    function renderLollipop() {
+      const shown = allItems.slice(0, 10);
+      const maxVal = Math.max(...shown.map((x) => x.tokens), 1);
+      body.innerHTML = "";
+      const list = appendElement(body, "div", "", {
+        attrs: { role: "list", "aria-label": "Top models lollipop ranking" },
+        style: { display: "flex", flexDirection: "column", gap: "0.65rem" },
+      });
+
+      shown.forEach((item, idx) => {
+        const col = colorOfSource(item.source, idx);
+        const w = Math.max((item.tokens / maxVal) * 100, 3);
+        const row = appendElement(list, "div", "", {
+          attrs: { role: "listitem" },
+          style: {
+            display: "grid",
+            gridTemplateColumns: "minmax(145px, 230px) 1fr auto",
+            alignItems: "center",
+            gap: "0.75rem",
+            fontSize: "0.78rem",
+          },
+        });
+        const labelCol = appendElement(row, "div", "", {
+          style: { display: "flex", alignItems: "center", gap: "0.4rem", minWidth: "0" },
+        });
+        appendElement(labelCol, "span", String(idx + 1).padStart(2, "0"), {
+          style: { color: "var(--text-faint)", fontFamily: "var(--font-monospace)", fontSize: "0.7rem", flexShrink: "0" },
+        });
+        appendElement(labelCol, "span", item.source, {
+          style: {
+            padding: "0.06rem 0.4rem",
+            borderRadius: "5px",
+            fontSize: "0.64rem",
+            fontWeight: "650",
+            color: col,
+            background: pillBg,
+            flexShrink: "0",
+          },
+        });
+        appendElement(labelCol, "span", item.model, {
+          style: {
+            color: "var(--text-normal)",
+            fontWeight: "600",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          },
+        });
+
+        const stemWrap = appendElement(row, "div", "", {
+          style: { position: "relative", height: "16px", display: "flex", alignItems: "center" },
+        });
+        appendElement(stemWrap, "div", "", {
+          style: { width: "100%", height: "2px", borderRadius: "999px", background: trackBg },
+        });
+        appendElement(stemWrap, "div", "", {
+          style: { position: "absolute", left: "0", height: "2px", borderRadius: "999px", width: `${w.toFixed(1)}%`, background: col },
+        });
+        appendElement(stemWrap, "div", "", {
+          style: {
+            position: "absolute",
+            left: `calc(${w.toFixed(1)}% - 5px)`,
+            width: "10px",
+            height: "10px",
+            borderRadius: "50%",
+            background: col,
+            border: "2px solid var(--background-primary)",
+            boxSizing: "border-box",
+          },
+        });
+
+        appendElement(row, "div", `${compact(item.tokens)} · ${percentage(item.tokens, total)}`, {
+          style: {
+            color: "var(--text-muted)",
+            fontFamily: "var(--font-monospace)",
+            fontSize: "0.73rem",
+            fontVariantNumeric: "tabular-nums",
+            whiteSpace: "nowrap",
+          },
+        });
+      });
+    }
+
+    function setMode(mode) {
+      activeMode = mode;
+      modeButtons.forEach(({ btn, id }) => {
+        const isActive = id === mode;
+        btn.style.background = isActive ? accentBtn : "transparent";
+        btn.style.color = isActive ? "#ffffff" : "var(--text-muted)";
+      });
+      if (mode === "sankey") renderSankey();
+      else renderLollipop();
+    }
+
+    [
+      ["sankey", "Sankey"],
+      ["lollipop", "Lollipop"],
+    ].forEach(([id, label]) => {
+      const btn = appendElement(switcher, "button", label, {
+        style: {
+          border: "none",
+          padding: "0.18rem 0.55rem",
+          borderRadius: "6px",
+          fontSize: "0.7rem",
+          fontWeight: "650",
+          cursor: "pointer",
+          transition: "background 120ms ease, color 120ms ease",
+        },
+      });
+      btn.addEventListener("click", () => setMode(id));
+      modeButtons.push({ btn, id });
     });
 
-    row.addEventListener("mouseenter", () => setActive(idx));
-    row.addEventListener("mouseleave", () => setActive(null));
-    rowEls.push(row);
-  });
-}
-
-try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
-  const ranked = groupBy(data.usage_events ?? [], modelKey, (event) => tokenTotal(event.usage));
-  const total = ranked.reduce((sum, [, value]) => sum + value, 0);
-  const dark = document.body.classList.contains("theme-dark");
-  const palette = dark
-    ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
-    : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderRankedBreakdown(ranked, total, {
-    title: "MODEL DISTRIBUTION",
-    unit: "tokens",
-    itemNoun: "models",
-    palette,
-    otherColor: dark ? "#6e7681" : "#94a3b8",
-    dark,
-    parseLabel: (label, isOther) => {
-      if (isOther) return { badge: "", primary: label, secondary: "" };
-      const idx = label.indexOf("/");
-      if (idx === -1) return { badge: "", primary: label, secondary: "" };
-      return { badge: label.slice(0, idx), primary: label.slice(idx + 1), secondary: "" };
-    },
-  });
+    setMode(activeMode);
+  }
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1309,7 +1379,6 @@ try {
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
 const configuredHomePath = "__TOKENCHECK_HOME_PATH__";
-const maxVisibleRows = 8;
 
 function inferHomePath() {
   const basePath = app?.vault?.adapter?.basePath;
@@ -1336,7 +1405,11 @@ function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
 
-const exactNumber = new Intl.NumberFormat("en-US");
+function percentage(value, total) {
+  if (!total || !value) return "0%";
+  const share = (value / total) * 100;
+  return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
+}
 
 function appendElement(parent, tag, text = "", options = {}) {
   const element = document.createElement(tag);
@@ -1347,327 +1420,205 @@ function appendElement(parent, tag, text = "", options = {}) {
   return element;
 }
 
-function groupBy(items, keyFn, valueFn) {
-  const map = new Map();
-  for (const item of items) {
-    const key = keyFn(item);
-    if (!key || key.includes("unknown")) continue;
-    map.set(key, (map.get(key) ?? 0) + valueFn(item));
-  }
-  return [...map.entries()].sort((a, b) => b[1] - a[1]);
+function localDateString(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function percentage(value, total) {
-  if (!total || !value) return "0%";
-  const share = (value / total) * 100;
-  return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
+function addDays(date, amount) {
+  const next = new Date(date);
+  next.setDate(next.getDate() + amount);
+  return next;
 }
 
-function renderRankedBreakdown(items, total, options) {
-  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
-  if (items.length === 0 || total <= 0) {
-    dv.paragraph(`No ${unit} data found.`);
-    return;
+function smoothPath(points) {
+  if (points.length < 2) return "";
+  let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
   }
+  return d;
+}
 
-  const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
-  const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
-
-  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
-    label,
-    value,
-    isOther: false,
-    color: palette[index % palette.length],
-  }));
-  const rest = items.slice(maxVisibleRows);
-  if (rest.length > 0) {
-    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
-    visible.push({
-      label: `Other (${rest.length} more)`,
-      value: otherValue,
-      isOther: true,
-      color: otherColor,
-    });
-  }
-
-  const maxValue = Math.max(...visible.map((row) => row.value), 1);
-
-  const card = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
-    style: {
-      width: "100%",
-      maxWidth: "100%",
-      boxSizing: "border-box",
-      margin: "0.5rem 0 1.5rem",
-      padding: "1.1rem 1.2rem 1rem",
-      borderRadius: "12px",
-      border: `1px solid ${borderColor}`,
-      background: "var(--background-primary)",
-    },
-  });
-
-  const header = appendElement(card, "div", "", {
-    style: {
-      display: "flex",
-      flexWrap: "wrap",
-      justifyContent: "space-between",
-      alignItems: "center",
-      gap: "0.5rem",
-      marginBottom: "0.75rem",
-    },
-  });
-  const headerLeft = appendElement(header, "div", "", {
-    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
-  });
-  appendElement(headerLeft, "span", title, {
-    style: {
-      color: "var(--text-muted)",
-      fontSize: "0.7rem",
-      fontWeight: "700",
-      letterSpacing: "0.08em",
-    },
-  });
-  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
-    style: {
-      padding: "0.14rem 0.5rem",
-      borderRadius: "999px",
-      fontSize: "0.68rem",
-      fontWeight: "600",
-      fontVariantNumeric: "tabular-nums",
-      color: "var(--text-muted)",
-      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-    },
-  });
-
-  const defaultReadout = `${compact(total)} ${unit}`;
-  const readout = appendElement(header, "div", defaultReadout, {
-    attrs: { "aria-live": "polite" },
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "0.8rem",
-      fontWeight: "650",
-      fontVariantNumeric: "tabular-nums",
-    },
-  });
-
-  const ribbon = appendElement(card, "div", "", {
-    attrs: { role: "img", "aria-label": `${title} share ribbon` },
-    style: {
-      display: "flex",
-      gap: "2px",
-      width: "100%",
-      height: "10px",
-      borderRadius: "999px",
-      overflow: "hidden",
-      background: trackBg,
-      marginBottom: "0.95rem",
-    },
-  });
-
-  const segEls = [];
-  const rowEls = [];
-  const setActive = (activeIdx) => {
-    segEls.forEach((el, idx) => {
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
-    });
-    rowEls.forEach((el, idx) => {
-      el.style.background = activeIdx === idx ? hoverBg : "transparent";
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
-    });
-    if (activeIdx === null) {
-      readout.textContent = defaultReadout;
-    } else {
-      const item = visible[activeIdx];
-      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
-    }
-  };
-
-  visible.forEach((item, idx) => {
-    const sharePct = (item.value / total) * 100;
-    const seg = appendElement(ribbon, "div", "", {
-      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
-      style: {
-        width: `${Math.max(sharePct, 0.8)}%`,
-        height: "100%",
-        background: item.color,
-        transition: "opacity 120ms ease",
-        cursor: "default",
-      },
-    });
-    seg.addEventListener("mouseenter", () => setActive(idx));
-    seg.addEventListener("mouseleave", () => setActive(null));
-    segEls.push(seg);
-  });
-
-  const list = appendElement(card, "div", "", {
-    attrs: { role: "list", "aria-label": `${title} ranking` },
-    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
-  });
-
-  visible.forEach((item, idx) => {
-    const share = percentage(item.value, total);
-    const relPct = (item.value / maxValue) * 100;
-    const parsed = parseLabel(item.label, item.isOther);
-
-    const row = appendElement(list, "div", "", {
-      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
-      style: {
-        display: "flex",
-        flexDirection: "column",
-        gap: "0.3rem",
-        padding: "0.45rem 0.55rem",
-        borderRadius: "8px",
-        transition: "background 120ms ease, opacity 120ms ease",
-      },
-    });
-
-    const top = appendElement(row, "div", "", {
-      style: {
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "0.6rem",
-        minWidth: "0",
-      },
-    });
-
-    const left = appendElement(top, "div", "", {
-      style: {
-        display: "flex",
-        alignItems: "center",
-        gap: "0.45rem",
-        minWidth: "0",
-        flex: "1 1 auto",
-      },
-    });
-
-    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
-      style: {
-        width: "1.3rem",
-        flexShrink: "0",
-        color: "var(--text-faint)",
-        fontSize: "0.7rem",
-        fontFamily: "var(--font-monospace)",
-        fontVariantNumeric: "tabular-nums",
-      },
-    });
-
-    appendElement(left, "span", "", {
-      style: {
-        width: "8px",
-        height: "8px",
-        borderRadius: "2px",
-        background: item.color,
-        flexShrink: "0",
-      },
-    });
-
-    appendElement(left, "span", parsed.primary, {
-      style: {
-        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
-        fontSize: "0.82rem",
-        fontWeight: item.isOther ? "500" : "600",
-        flexShrink: "0",
-        whiteSpace: "nowrap",
-      },
-    });
-
-    if (parsed.secondary) {
-      appendElement(left, "span", parsed.secondary, {
-        style: {
-          color: "var(--text-faint)",
-          fontSize: "0.72rem",
-          fontFamily: "var(--font-monospace)",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          minWidth: "0",
-        },
-      });
-    }
-
-    const right = appendElement(top, "div", "", {
-      style: {
-        display: "inline-flex",
-        alignItems: "baseline",
-        gap: "0.45rem",
-        flexShrink: "0",
-        fontVariantNumeric: "tabular-nums",
-        whiteSpace: "nowrap",
-      },
-    });
-    appendElement(right, "span", compact(item.value), {
-      style: {
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "650",
-      },
-    });
-    appendElement(right, "span", share, {
-      style: {
-        minWidth: "2.8rem",
-        textAlign: "right",
-        color: "var(--text-muted)",
-        fontSize: "0.72rem",
-      },
-    });
-
-    const barRow = appendElement(row, "div", "", {
-      style: {
-        display: "flex",
-        alignItems: "center",
-        paddingLeft: "1.75rem",
-      },
-    });
-    const track = appendElement(barRow, "div", "", {
-      style: {
-        width: "100%",
-        height: "4px",
-        borderRadius: "999px",
-        overflow: "hidden",
-        background: trackBg,
-      },
-    });
-    appendElement(track, "div", "", {
-      style: {
-        width: `${Math.max(relPct, 1.5)}%`,
-        height: "100%",
-        borderRadius: "999px",
-        background: item.color,
-      },
-    });
-
-    row.addEventListener("mouseenter", () => setActive(idx));
-    row.addEventListener("mouseleave", () => setActive(null));
-    rowEls.push(row);
-  });
+function sparklineSvg(values, color, gradId) {
+  const w = 180;
+  const h = 34;
+  const pad = 4;
+  const max = Math.max(...values, 1);
+  const pts = values.map((v, i) => [
+    pad + (i / Math.max(values.length - 1, 1)) * (w - pad * 2),
+    h - pad - (v / max) * (h - pad * 2),
+  ]);
+  const line = smoothPath(pts);
+  const area = `${line} L ${pts[pts.length - 1][0].toFixed(1)} ${h} L ${pts[0][0].toFixed(1)} ${h} Z`;
+  const last = pts[pts.length - 1];
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:34px;display:block;overflow:visible">
+    <defs>
+      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${color}" stop-opacity="0.26" />
+        <stop offset="100%" stop-color="${color}" stop-opacity="0" />
+      </linearGradient>
+    </defs>
+    <path d="${area}" fill="url(#${gradId})" />
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" />
+    <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6" fill="${color}" />
+  </svg>`;
 }
 
 try {
   const raw = await app.vault.adapter.read(snapshotPath);
   const data = JSON.parse(raw);
-  const ranked = groupBy(data.usage_events ?? [], (event) => displayPath(event.project), (event) => tokenTotal(event.usage));
-  const total = ranked.reduce((sum, [, value]) => sum + value, 0);
   const dark = document.body.classList.contains("theme-dark");
+  const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
   const palette = dark
-    ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
-    : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderRankedBreakdown(ranked, total, {
-    title: "PROJECT DISTRIBUTION",
-    unit: "tokens",
-    itemNoun: "projects",
-    palette,
-    otherColor: dark ? "#6e7681" : "#94a3b8",
-    dark,
-    parseLabel: (label, isOther) => {
-      if (isOther) return { primary: label, secondary: "" };
-      const clean = label.replace(/\/+$/, "");
-      const idx = clean.lastIndexOf("/");
-      if (idx === -1) return { primary: clean, secondary: "" };
-      return { primary: clean.slice(idx + 1) || clean, secondary: clean.slice(0, idx) };
-    },
-  });
+    ? ["#58a6ff", "#c084fc", "#56d364", "#f2cc60", "#39c5cf", "#ff7b72"]
+    : ["#2563eb", "#9333ea", "#16a34a", "#d97706", "#0891b2", "#e11d48"];
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const recent14Keys = [];
+  for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
+
+  const projectMap = new Map();
+  for (const event of data.usage_events ?? []) {
+    const path = displayPath(event.project);
+    if (!path || path.includes("unknown")) continue;
+    const t = tokenTotal(event.usage);
+    const entry = projectMap.get(path) ?? { path, tokens: 0, days: new Set(), sessions: new Set(), byDay: new Map() };
+    entry.tokens += t;
+    if (event.date && event.date !== "unknown") {
+      entry.days.add(event.date);
+      entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+    }
+    if (event.session_id) entry.sessions.add(`${event.source}:${event.session_id}`);
+    projectMap.set(path, entry);
+  }
+
+  const ranked = [...projectMap.values()].filter((p) => p.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  const total = ranked.reduce((sum, p) => sum + p.tokens, 0);
+
+  if (ranked.length === 0 || total <= 0) {
+    dv.paragraph("No project usage data found.");
+  } else {
+    const wrap = appendElement(dv.container, "div", "", {
+      attrs: { role: "group", "aria-label": "Top projects sparkline cards" },
+      style: { display: "flex", flexDirection: "column", gap: "0.65rem", margin: "0.5rem 0 1.5rem" },
+    });
+
+    const grid = appendElement(wrap, "div", "", {
+      style: {
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+        gap: "0.7rem",
+      },
+    });
+
+    const topProjects = ranked.slice(0, 6);
+    topProjects.forEach((proj, idx) => {
+      const accent = palette[idx % palette.length];
+      const clean = proj.path.replace(/\/+$/, "");
+      const slash = clean.lastIndexOf("/");
+      const name = slash === -1 ? clean : (clean.slice(slash + 1) || clean);
+      const parent = slash === -1 ? "" : clean.slice(0, slash);
+      const sparkVals = recent14Keys.map((k) => proj.byDay.get(k) ?? 0);
+
+      const card = appendElement(grid, "div", "", {
+        style: {
+          padding: "0.95rem 1.05rem 0.8rem",
+          borderRadius: "12px",
+          border: `1px solid ${borderColor}`,
+          background: "var(--background-primary)",
+          display: "flex",
+          flexDirection: "column",
+          gap: "0.45rem",
+          minWidth: "0",
+        },
+      });
+
+      const head = appendElement(card, "div", "", {
+        style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem" },
+      });
+      const titleBox = appendElement(head, "div", "", { style: { minWidth: "0", flex: "1 1 auto" } });
+      appendElement(titleBox, "div", name, {
+        style: {
+          color: "var(--text-normal)",
+          fontSize: "0.86rem",
+          fontWeight: "700",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        },
+      });
+      if (parent) {
+        appendElement(titleBox, "div", parent, {
+          style: {
+            color: "var(--text-faint)",
+            fontSize: "0.69rem",
+            fontFamily: "var(--font-monospace)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            marginTop: "0.1rem",
+          },
+        });
+      }
+      appendElement(head, "span", percentage(proj.tokens, total), {
+        style: {
+          color: "var(--text-muted)",
+          fontSize: "0.72rem",
+          fontFamily: "var(--font-monospace)",
+          fontVariantNumeric: "tabular-nums",
+          flexShrink: "0",
+        },
+      });
+
+      const mid = appendElement(card, "div", "", {
+        style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.5rem" },
+      });
+      appendElement(mid, "span", compact(proj.tokens), {
+        style: {
+          color: "var(--text-normal)",
+          fontSize: "1.18rem",
+          fontWeight: "750",
+          fontVariantNumeric: "tabular-nums",
+        },
+      });
+      appendElement(mid, "span", `${proj.days.size}d · ${proj.sessions.size} sess`, {
+        style: {
+          color: "var(--text-faint)",
+          fontSize: "0.7rem",
+          fontVariantNumeric: "tabular-nums",
+        },
+      });
+
+      const sparkBox = appendElement(card, "div", "", { style: { marginTop: "0.15rem" } });
+      sparkBox.innerHTML = sparklineSvg(sparkVals, accent, `tkc-pj-sp-${idx}`);
+    });
+
+    if (ranked.length > topProjects.length) {
+      const rest = ranked.slice(topProjects.length);
+      const restTokens = rest.reduce((sum, p) => sum + p.tokens, 0);
+      appendElement(
+        wrap,
+        "div",
+        `Other ${rest.length} projects · ${compact(restTokens)} tokens (${percentage(restTokens, total)})`,
+        {
+          style: {
+            color: "var(--text-faint)",
+            fontSize: "0.73rem",
+            fontVariantNumeric: "tabular-nums",
+          },
+        }
+      );
+    }
+  }
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1677,7 +1628,6 @@ try {
 
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
-const maxVisibleRows = 8;
 
 function compact(value) {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
@@ -1694,22 +1644,6 @@ function appendElement(parent, tag, text = "", options = {}) {
   return element;
 }
 
-function groupBy(items, keyFn, valueFn) {
-  const map = new Map();
-  for (const item of items) {
-    const key = keyFn(item);
-    if (!key || key.includes("unknown")) continue;
-    map.set(key, (map.get(key) ?? 0) + valueFn(item));
-  }
-  return [...map.entries()].sort((a, b) => b[1] - a[1]);
-}
-
-function percentage(value, total) {
-  if (!total || !value) return "0%";
-  const share = (value / total) * 100;
-  return share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
-}
-
 const SOURCE_COLORS = {
   claude: { dark: "#f0a060", light: "#d97736" },
   codex: { dark: "#58a6ff", light: "#2563eb" },
@@ -1719,316 +1653,179 @@ const SOURCE_COLORS = {
   antigravity: { dark: "#c084fc", light: "#9333ea" },
 };
 
-function renderRankedBreakdown(items, total, options) {
-  const { title, unit, itemNoun, palette, otherColor, dark, parseLabel } = options;
-  if (items.length === 0 || total <= 0) {
-    dv.paragraph(`No ${unit} data found.`);
-    return;
-  }
-
+try {
+  const raw = await app.vault.adapter.read(snapshotPath);
+  const data = JSON.parse(raw);
+  const dark = document.body.classList.contains("theme-dark");
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const trackBg = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.06)";
+  const emptyDot = dark ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.14)";
   const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
 
-  const visible = items.slice(0, maxVisibleRows).map(([label, value], index) => ({
-    label,
-    value,
-    isOther: false,
-    color: palette[index % palette.length],
-  }));
-  const rest = items.slice(maxVisibleRows);
-  if (rest.length > 0) {
-    const otherValue = rest.reduce((sum, [, v]) => sum + v, 0);
-    visible.push({
-      label: `Other (${rest.length} more)`,
-      value: otherValue,
-      isOther: true,
-      color: otherColor,
-    });
+  const toolMap = new Map();
+  const agentTotals = new Map();
+
+  for (const event of data.tool_events ?? []) {
+    const src = String(event.source ?? "").trim().toLowerCase();
+    const tool = String(event.tool ?? "").trim();
+    if (!src || !tool || tool === "unknown") continue;
+    agentTotals.set(src, (agentTotals.get(src) ?? 0) + 1);
+    const entry = toolMap.get(tool) ?? { tool, total: 0, byAgent: new Map() };
+    entry.total += 1;
+    entry.byAgent.set(src, (entry.byAgent.get(src) ?? 0) + 1);
+    toolMap.set(tool, entry);
   }
 
-  const maxValue = Math.max(...visible.map((row) => row.value), 1);
+  const agents = [...agentTotals.entries()].sort((a, b) => b[1] - a[1]).map(([src]) => src);
+  const tools = [...toolMap.values()].sort((a, b) => b.total - a.total).slice(0, 10);
+  const totalCalls = [...toolMap.values()].reduce((sum, t) => sum + t.total, 0);
 
-  const card = appendElement(dv.container, "div", "", {
-    attrs: { role: "group", "aria-label": `${title} ${unit} distribution` },
-    style: {
-      width: "100%",
-      maxWidth: "100%",
-      boxSizing: "border-box",
-      margin: "0.5rem 0 1.5rem",
-      padding: "1.1rem 1.2rem 1rem",
-      borderRadius: "12px",
-      border: `1px solid ${borderColor}`,
-      background: "var(--background-primary)",
-    },
-  });
-
-  const header = appendElement(card, "div", "", {
-    style: {
-      display: "flex",
-      flexWrap: "wrap",
-      justifyContent: "space-between",
-      alignItems: "center",
-      gap: "0.5rem",
-      marginBottom: "0.75rem",
-    },
-  });
-  const headerLeft = appendElement(header, "div", "", {
-    style: { display: "inline-flex", alignItems: "center", gap: "0.5rem" },
-  });
-  appendElement(headerLeft, "span", title, {
-    style: {
-      color: "var(--text-muted)",
-      fontSize: "0.7rem",
-      fontWeight: "700",
-      letterSpacing: "0.08em",
-    },
-  });
-  appendElement(headerLeft, "span", `${items.length} ${itemNoun}`, {
-    style: {
-      padding: "0.14rem 0.5rem",
-      borderRadius: "999px",
-      fontSize: "0.68rem",
-      fontWeight: "600",
-      fontVariantNumeric: "tabular-nums",
-      color: "var(--text-muted)",
-      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-    },
-  });
-
-  const defaultReadout = `${compact(total)} ${unit}`;
-  const readout = appendElement(header, "div", defaultReadout, {
-    attrs: { "aria-live": "polite" },
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "0.8rem",
-      fontWeight: "650",
-      fontVariantNumeric: "tabular-nums",
-    },
-  });
-
-  const ribbon = appendElement(card, "div", "", {
-    attrs: { role: "img", "aria-label": `${title} share ribbon` },
-    style: {
-      display: "flex",
-      gap: "2px",
-      width: "100%",
-      height: "10px",
-      borderRadius: "999px",
-      overflow: "hidden",
-      background: trackBg,
-      marginBottom: "0.95rem",
-    },
-  });
-
-  const segEls = [];
-  const rowEls = [];
-  const setActive = (activeIdx) => {
-    segEls.forEach((el, idx) => {
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.28";
-    });
-    rowEls.forEach((el, idx) => {
-      el.style.background = activeIdx === idx ? hoverBg : "transparent";
-      el.style.opacity = activeIdx === null || activeIdx === idx ? "1" : "0.52";
-    });
-    if (activeIdx === null) {
-      readout.textContent = defaultReadout;
-    } else {
-      const item = visible[activeIdx];
-      readout.textContent = `${exactNumber.format(item.value)} ${unit} · ${percentage(item.value, total)}`;
+  if (tools.length === 0 || agents.length === 0) {
+    dv.paragraph("No tool call data found.");
+  } else {
+    let maxCell = 1;
+    for (const t of tools) {
+      for (const a of agents) {
+        const count = t.byAgent.get(a) ?? 0;
+        if (count > maxCell) maxCell = count;
+      }
     }
-  };
 
-  visible.forEach((item, idx) => {
-    const sharePct = (item.value / total) * 100;
-    const seg = appendElement(ribbon, "div", "", {
-      attrs: { "aria-label": `${item.label}: ${compact(item.value)} ${unit} (${percentage(item.value, total)})` },
+    const card = appendElement(dv.container, "div", "", {
+      attrs: { role: "group", "aria-label": "Agent by tool call dot matrix" },
       style: {
-        width: `${Math.max(sharePct, 0.8)}%`,
-        height: "100%",
-        background: item.color,
-        transition: "opacity 120ms ease",
-        cursor: "default",
-      },
-    });
-    seg.addEventListener("mouseenter", () => setActive(idx));
-    seg.addEventListener("mouseleave", () => setActive(null));
-    segEls.push(seg);
-  });
-
-  const list = appendElement(card, "div", "", {
-    attrs: { role: "list", "aria-label": `${title} ranking` },
-    style: { display: "flex", flexDirection: "column", gap: "0.22rem" },
-  });
-
-  visible.forEach((item, idx) => {
-    const share = percentage(item.value, total);
-    const relPct = (item.value / maxValue) * 100;
-    const parsed = parseLabel(item.label, item.isOther);
-
-    const row = appendElement(list, "div", "", {
-      attrs: { role: "listitem", "aria-label": `${item.label}: ${compact(item.value)} ${unit}, ${share}` },
-      style: {
-        display: "flex",
-        flexDirection: "column",
-        gap: "0.3rem",
-        padding: "0.45rem 0.55rem",
-        borderRadius: "8px",
-        transition: "background 120ms ease, opacity 120ms ease",
+        width: "100%",
+        boxSizing: "border-box",
+        margin: "0.5rem 0 1.5rem",
+        padding: "1.1rem 1.2rem 1rem",
+        borderRadius: "12px",
+        border: `1px solid ${borderColor}`,
+        background: "var(--background-primary)",
+        overflowX: "auto",
       },
     });
 
-    const top = appendElement(row, "div", "", {
+    const header = appendElement(card, "div", "", {
       style: {
         display: "flex",
-        alignItems: "center",
+        flexWrap: "wrap",
         justifyContent: "space-between",
-        gap: "0.6rem",
-        minWidth: "0",
-      },
-    });
-
-    const left = appendElement(top, "div", "", {
-      style: {
-        display: "flex",
         alignItems: "center",
-        gap: "0.45rem",
-        minWidth: "0",
-        flex: "1 1 auto",
+        gap: "0.5rem",
+        marginBottom: "0.75rem",
       },
     });
-
-    appendElement(left, "span", item.isOther ? "··" : String(idx + 1).padStart(2, "0"), {
+    appendElement(header, "span", "AGENT × TOOL MATRIX", {
+      style: { color: "var(--text-muted)", fontSize: "0.7rem", fontWeight: "700", letterSpacing: "0.08em" },
+    });
+    const defaultStatus = `${exactNumber.format(totalCalls)} calls · ${toolMap.size} tools`;
+    const statusLine = appendElement(header, "span", defaultStatus, {
+      attrs: { "aria-live": "polite" },
       style: {
-        width: "1.3rem",
-        flexShrink: "0",
-        color: "var(--text-faint)",
-        fontSize: "0.7rem",
+        color: "var(--text-normal)",
+        fontSize: "0.75rem",
         fontFamily: "var(--font-monospace)",
         fontVariantNumeric: "tabular-nums",
       },
     });
 
-    appendElement(left, "span", "", {
+    const gridCols = `minmax(125px, 180px) repeat(${agents.length}, minmax(68px, 1fr)) 68px`;
+    const headRow = appendElement(card, "div", "", {
       style: {
-        width: "8px",
-        height: "8px",
-        borderRadius: "2px",
-        background: item.color,
-        flexShrink: "0",
+        display: "grid",
+        gridTemplateColumns: gridCols,
+        alignItems: "center",
+        padding: "0 0.4rem 0.5rem",
+        borderBottom: `1px solid ${borderColor}`,
+        fontSize: "0.7rem",
+        fontWeight: "650",
+        color: "var(--text-muted)",
       },
     });
+    appendElement(headRow, "span", "TOOL");
+    agents.forEach((a) => {
+      const tone = SOURCE_COLORS[a];
+      const col = tone ? (dark ? tone.dark : tone.light) : "var(--text-muted)";
+      appendElement(headRow, "span", a, {
+        style: { textAlign: "center", color: col, textTransform: "capitalize" },
+      });
+    });
+    appendElement(headRow, "span", "TOTAL", { style: { textAlign: "right" } });
 
-    if (parsed.badge) {
-      const badgeTone = SOURCE_COLORS[parsed.badge.toLowerCase()];
-      const badgeColor = badgeTone ? (dark ? badgeTone.dark : badgeTone.light) : item.color;
-      appendElement(left, "span", parsed.badge, {
+    tools.forEach((t, idx) => {
+      const row = appendElement(card, "div", "", {
         style: {
-          padding: "0.08rem 0.42rem",
-          borderRadius: "5px",
-          fontSize: "0.66rem",
-          fontWeight: "650",
-          letterSpacing: "0.02em",
-          flexShrink: "0",
-          color: badgeColor,
-          background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
+          display: "grid",
+          gridTemplateColumns: gridCols,
+          alignItems: "center",
+          padding: "0.48rem 0.4rem",
+          borderBottom: idx === tools.length - 1 ? "none" : `1px solid ${borderColor}`,
+          borderRadius: "6px",
+          transition: "background 120ms ease",
         },
       });
-    }
 
-    appendElement(left, "span", parsed.primary, {
-      style: {
-        color: item.isOther ? "var(--text-muted)" : "var(--text-normal)",
-        fontSize: "0.82rem",
-        fontWeight: item.isOther ? "500" : "600",
-        fontFamily: item.isOther ? "inherit" : "var(--font-monospace)",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-        minWidth: "0",
-      },
-    });
+      appendElement(row, "span", t.tool, {
+        style: {
+          color: "var(--text-normal)",
+          fontSize: "0.78rem",
+          fontFamily: "var(--font-monospace)",
+          fontWeight: "600",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        },
+      });
 
-    const right = appendElement(top, "div", "", {
-      style: {
-        display: "inline-flex",
-        alignItems: "baseline",
-        gap: "0.45rem",
-        flexShrink: "0",
-        fontVariantNumeric: "tabular-nums",
-        whiteSpace: "nowrap",
-      },
-    });
-    appendElement(right, "span", compact(item.value), {
-      style: {
-        color: "var(--text-normal)",
-        fontSize: "0.8rem",
-        fontWeight: "650",
-      },
-    });
-    appendElement(right, "span", share, {
-      style: {
-        minWidth: "2.8rem",
-        textAlign: "right",
-        color: "var(--text-muted)",
-        fontSize: "0.72rem",
-      },
-    });
+      agents.forEach((a) => {
+        const count = t.byAgent.get(a) ?? 0;
+        const cell = appendElement(row, "div", "", {
+          style: { display: "flex", justifyContent: "center", alignItems: "center", height: "28px" },
+        });
+        if (count === 0) {
+          appendElement(cell, "span", "", {
+            style: { width: "5px", height: "5px", borderRadius: "50%", background: emptyDot },
+          });
+        } else {
+          const tone = SOURCE_COLORS[a];
+          const col = tone ? (dark ? tone.dark : tone.light) : (dark ? "#58a6ff" : "#2563eb");
+          const size = Math.round(9 + Math.sqrt(count / maxCell) * 17);
+          const dot = appendElement(cell, "span", "", {
+            attrs: { "aria-label": `${t.tool} on ${a}: ${exactNumber.format(count)} calls` },
+            style: {
+              width: `${size}px`,
+              height: `${size}px`,
+              borderRadius: "50%",
+              background: col,
+              opacity: "0.88",
+              cursor: "default",
+              transition: "transform 120ms ease",
+            },
+          });
+          dot.addEventListener("mouseenter", () => {
+            dot.style.transform = "scale(1.18)";
+            statusLine.textContent = `${t.tool} (${a}) · ${exactNumber.format(count)} calls`;
+          });
+          dot.addEventListener("mouseleave", () => {
+            dot.style.transform = "scale(1)";
+            statusLine.textContent = defaultStatus;
+          });
+        }
+      });
 
-    const barRow = appendElement(row, "div", "", {
-      style: {
-        display: "flex",
-        alignItems: "center",
-        paddingLeft: "1.75rem",
-      },
-    });
-    const track = appendElement(barRow, "div", "", {
-      style: {
-        width: "100%",
-        height: "4px",
-        borderRadius: "999px",
-        overflow: "hidden",
-        background: trackBg,
-      },
-    });
-    appendElement(track, "div", "", {
-      style: {
-        width: `${Math.max(relPct, 1.5)}%`,
-        height: "100%",
-        borderRadius: "999px",
-        background: item.color,
-      },
-    });
+      appendElement(row, "span", compact(t.total), {
+        style: {
+          textAlign: "right",
+          color: "var(--text-muted)",
+          fontSize: "0.75rem",
+          fontFamily: "var(--font-monospace)",
+          fontVariantNumeric: "tabular-nums",
+        },
+      });
 
-    row.addEventListener("mouseenter", () => setActive(idx));
-    row.addEventListener("mouseleave", () => setActive(null));
-    rowEls.push(row);
-  });
-}
-
-try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
-  const ranked = groupBy(data.tool_events ?? [], (event) => `${event.source}/${event.tool}`, () => 1);
-  const total = ranked.reduce((sum, [, value]) => sum + value, 0);
-  const dark = document.body.classList.contains("theme-dark");
-  const palette = dark
-    ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
-    : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
-  renderRankedBreakdown(ranked, total, {
-    title: "TOOL CALLS",
-    unit: "calls",
-    itemNoun: "tools",
-    palette,
-    otherColor: dark ? "#6e7681" : "#94a3b8",
-    dark,
-    parseLabel: (label, isOther) => {
-      if (isOther) return { badge: "", primary: label };
-      const idx = label.indexOf("/");
-      if (idx === -1) return { badge: "", primary: label };
-      return { badge: label.slice(0, idx), primary: label.slice(idx + 1) };
-    },
-  });
+      row.addEventListener("mouseenter", () => { row.style.background = hoverBg; });
+      row.addEventListener("mouseleave", () => { row.style.background = "transparent"; });
+    });
+  }
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
