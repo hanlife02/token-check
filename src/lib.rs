@@ -309,6 +309,7 @@ pub fn run() -> Result<()> {
             .transpose()?,
     };
     let home = cli.home.clone();
+    let machine = config::resolve_machine_name(app_config.machine.as_deref());
 
     if matches!(command, Command::Fetch) {
         let obsidian_snapshot = app_config
@@ -321,6 +322,7 @@ pub fn run() -> Result<()> {
             home,
             settings.data_file.clone(),
             obsidian_snapshot,
+            &machine,
             settings.language,
         );
     }
@@ -347,6 +349,7 @@ pub fn run() -> Result<()> {
             snapshot_file,
             dashboard_file,
             *fetch,
+            &machine,
             settings.language,
         );
     }
@@ -420,6 +423,11 @@ fn run_config_interactive(mut app_config: AppConfig) -> Result<()> {
         label_config_data_file(app_config.language),
         &app_config.data_file,
     )?;
+    app_config.machine = prompt_optional_machine(
+        app_config.language,
+        label_config_machine(app_config.language),
+        app_config.machine.as_deref(),
+    )?;
     app_config.pricing_file = prompt_optional_path(
         app_config.language,
         label_config_pricing_file(app_config.language),
@@ -480,6 +488,11 @@ fn print_config(app_config: AppConfig) -> Result<()> {
         "{}: {}",
         label_config_data_file(language),
         app_config.data_file.display()
+    );
+    println!(
+        "{}: {}",
+        label_config_machine(language),
+        format_optional_machine(app_config.machine.as_deref(), language)
     );
     println!(
         "{}: {}",
@@ -555,10 +568,12 @@ fn run_obsidian(
     snapshot_file: PathBuf,
     dashboard_file: PathBuf,
     fetch: bool,
+    machine: &str,
     language: Language,
 ) -> Result<()> {
     if fetch {
-        run_fetch(filter, home, snapshot_file.clone(), None, language)?;
+        let shard_file = snapshot::machine_shard_path(&snapshot_file, machine);
+        run_fetch(filter, home, shard_file, None, machine, language)?;
         println!();
     }
 
@@ -573,7 +588,7 @@ fn run_obsidian(
         label_config_obsidian_snapshot_file(language),
         snapshot_file.display()
     );
-    if !snapshot_file.exists() {
+    if snapshot::discover_snapshot_files(&snapshot_file).is_empty() {
         eprintln!(
             "{}: {}",
             label_obsidian_snapshot_missing(language),
@@ -992,6 +1007,41 @@ fn format_optional_path(path: Option<&Path>, language: Language) -> String {
         .unwrap_or_else(|| label_none(language).to_string())
 }
 
+fn prompt_optional_machine(
+    language: Language,
+    label: &str,
+    current: Option<&str>,
+) -> Result<Option<String>> {
+    let prompt = format!(
+        "{} [name/auto] ({}: {}): ",
+        label,
+        label_current(language),
+        format_optional_machine(current, language)
+    );
+    let input = prompt_line(&prompt)?;
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(current.map(str::to_string));
+    }
+    if matches!(
+        input.to_ascii_lowercase().as_str(),
+        "auto" | "none" | "null" | "-"
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(config::sanitize_machine_name(input)))
+}
+
+fn format_optional_machine(machine: Option<&str>, language: Language) -> String {
+    match machine.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => config::sanitize_machine_name(value),
+        None => {
+            let resolved = config::resolve_machine_name(None);
+            format!("{} ({resolved})", text(language, "auto", "自动"))
+        }
+    }
+}
+
 fn prompt_positive_usize(language: Language, label: &str, current: usize) -> Result<usize> {
     loop {
         let prompt = format!("{} ({}: {}): ", label, label_current(language), current);
@@ -1214,6 +1264,10 @@ fn label_config_source(language: Language) -> &'static str {
 
 fn label_config_data_file(language: Language) -> &'static str {
     text(language, "Snapshot data file", "快照数据文件")
+}
+
+fn label_config_machine(language: Language) -> &'static str {
+    text(language, "Machine name", "机器名称")
 }
 
 fn label_config_pricing_file(language: Language) -> &'static str {
@@ -1554,19 +1608,19 @@ fn report_data(
     from_json: bool,
 ) -> Result<ReportData> {
     if from_json {
-        return Ok(filter_data(snapshot::load(data_file)?, filter));
+        return Ok(filter_data(snapshot::load_merged(data_file)?, filter));
     }
 
     let roots = Roots {
         home: home.unwrap_or(home_dir()?),
     };
     let live = collect_data(filter, &roots)?;
-    if !data_file.exists() {
+    if snapshot::discover_snapshot_files(data_file).is_empty() {
         return Ok(live);
     }
 
     let warnings = live.warnings.clone();
-    let mut data = snapshot::load(data_file)?;
+    let mut data = snapshot::load_merged(data_file)?;
     snapshot::merge_preserving_growth(&mut data, live);
     data.warnings = warnings;
     Ok(filter_data(data, filter))
@@ -1577,6 +1631,7 @@ fn run_fetch(
     home: Option<PathBuf>,
     data_file: PathBuf,
     obsidian_snapshot: Option<PathBuf>,
+    machine: &str,
     language: Language,
 ) -> Result<()> {
     let roots = Roots {
@@ -1640,22 +1695,23 @@ fn run_fetch(
     );
 
     if let (Some(path), Some(incoming)) = (obsidian_snapshot, obsidian_incoming) {
-        if path != data_file {
-            let file_exists = path.exists();
-            let mut existing = snapshot::load_or_default(&path)?;
+        let shard_path = snapshot::machine_shard_path(&path, machine);
+        if shard_path != data_file {
+            let file_exists = shard_path.exists();
+            let mut existing = snapshot::load_or_default(&shard_path)?;
             let summary = snapshot::merge_preserving_growth(&mut existing, incoming);
             if summary.changed() || !file_exists {
-                snapshot::save(&path, &existing)?;
+                snapshot::save(&shard_path, &existing)?;
                 println!(
                     "{}: {}",
                     label_obsidian_snapshot_saved(language),
-                    path.display()
+                    shard_path.display()
                 );
             } else {
                 println!(
                     "{}: {}",
                     label_obsidian_snapshot_unchanged(language),
-                    path.display()
+                    shard_path.display()
                 );
             }
         }
@@ -2416,7 +2472,8 @@ struct HistogramColumn<'a> {
 
 impl UsageStats {
     fn add(&mut self, event: &crate::model::UsageEvent, pricing: &billing::Pricing) {
-        self.usage.add_assign(&event.usage);
+        let normalized = billing::normalized_usage(event);
+        self.usage.add_assign(&normalized);
         self.cost.add_assign(pricing.event_cost(event));
     }
 }
@@ -2764,6 +2821,11 @@ mod tests {
         assert_eq!(markdown.matches("```dataviewjs").count(), 5);
         assert!(markdown.contains("TOTAL TOKENS CONSUMED"));
         assert!(markdown.contains("BY AGENT · 14D SPARKLINE"));
+        assert!(markdown.contains("isLegacyCodexEvent"));
+        assert!(markdown.contains("usagePromptParts"));
+        assert!(markdown.contains("loadSnapshotBundle"));
+        assert!(markdown.contains("tkc-machine-change"));
+        assert!(markdown.contains("no-cache"));
         assert!(markdown.contains("const rangeStart = addDays(today, -364);"));
         assert!(markdown.contains("function renderSpline"));
         assert!(markdown.contains("function renderSankey"));

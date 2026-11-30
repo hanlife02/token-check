@@ -70,7 +70,7 @@ impl KimiUsage {
             input: self.input_other,
             cached_input: self.input_cache_read,
             cache_creation_input: self.input_cache_creation,
-            cache_creation_input_5m: 0,
+            cache_creation_input_5m: self.input_cache_creation,
             cache_creation_input_1h: 0,
             output: self.output,
             reasoning_output: 0,
@@ -468,6 +468,8 @@ mod tests {
         assert_eq!(sub_event.usage.input, 10);
         assert_eq!(sub_event.usage.cached_input, 30);
         assert_eq!(sub_event.usage.cache_creation_input, 40);
+        assert_eq!(sub_event.usage.cache_creation_input_5m, 40);
+        assert_eq!(sub_event.usage.cache_creation_input_1h, 0);
         assert_eq!(sub_event.usage.output, 20);
         assert_eq!(sub_event.usage.computed_total(), 100);
         assert_eq!(data.tool_events.len(), 1);

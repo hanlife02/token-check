@@ -174,10 +174,28 @@ fn collect_file(path: &Path) -> Result<ReportData> {
 fn claude_usage(value: &Value) -> Usage {
     let input = get_u64(value, "input_tokens");
     let cached_input = get_u64(value, "cache_read_input_tokens");
-    let cache_creation_input_5m = get_u64(value, "cache_creation_input_tokens")
-        + get_u64(value, "claude_cache_creation_5_m_tokens");
-    let cache_creation_input_1h = get_u64(value, "claude_cache_creation_1_h_tokens");
-    let cache_creation_input = cache_creation_input_5m + cache_creation_input_1h;
+    let raw_cache_creation = get_u64(value, "cache_creation_input_tokens");
+    let nested_5m = value
+        .pointer("/cache_creation/ephemeral_5m_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let nested_1h = value
+        .pointer("/cache_creation/ephemeral_1h_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let flat_5m = get_u64(value, "claude_cache_creation_5_m_tokens");
+    let flat_1h = get_u64(value, "claude_cache_creation_1_h_tokens");
+    let (cache_creation_input_5m, cache_creation_input_1h) = if nested_5m > 0 || nested_1h > 0 {
+        let breakdown_total = raw_cache_creation.max(nested_5m.saturating_add(nested_1h));
+        let cache_1h = nested_1h.saturating_add(flat_1h);
+        let cache_5m = breakdown_total
+            .saturating_sub(nested_1h)
+            .saturating_add(flat_5m);
+        (cache_5m, cache_1h)
+    } else {
+        (raw_cache_creation.saturating_add(flat_5m), flat_1h)
+    };
+    let cache_creation_input = cache_creation_input_5m.saturating_add(cache_creation_input_1h);
     let output = get_u64(value, "output_tokens");
 
     Usage {
@@ -285,6 +303,43 @@ mod tests {
         assert_eq!(usage.cache_creation_input_1h, 40);
         assert_eq!(usage.output, 60);
         assert_eq!(usage.computed_total(), 210);
+    }
+
+    #[test]
+    fn reads_nested_claude_cache_creation_breakdown_without_double_counting() {
+        let mixed = claude_usage(&json!({
+            "input_tokens": 100,
+            "cache_read_input_tokens": 2000,
+            "cache_creation_input_tokens": 500,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 200,
+                "ephemeral_1h_input_tokens": 300
+            },
+            "output_tokens": 50
+        }));
+
+        assert_eq!(mixed.input, 100);
+        assert_eq!(mixed.cached_input, 2000);
+        assert_eq!(mixed.cache_creation_input, 500);
+        assert_eq!(mixed.cache_creation_input_5m, 200);
+        assert_eq!(mixed.cache_creation_input_1h, 300);
+        assert_eq!(mixed.computed_total(), 2650);
+
+        let all_1h = claude_usage(&json!({
+            "input_tokens": 10,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 400,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 400
+            },
+            "output_tokens": 20
+        }));
+
+        assert_eq!(all_1h.cache_creation_input, 400);
+        assert_eq!(all_1h.cache_creation_input_5m, 0);
+        assert_eq!(all_1h.cache_creation_input_1h, 400);
+        assert_eq!(all_1h.computed_total(), 1330);
     }
 
     #[test]

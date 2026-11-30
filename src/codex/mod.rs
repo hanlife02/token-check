@@ -194,19 +194,30 @@ fn collect_file(path: &Path) -> Result<ReportData> {
 fn codex_usage(value: &Value) -> Usage {
     let input = get_u64(value, "input_tokens");
     let cached_input = get_u64(value, "cached_input_tokens");
+    let cache_creation_input = get_u64(value, "cache_write_input_tokens");
     let output = get_u64(value, "output_tokens");
     let reasoning_output = get_u64(value, "reasoning_output_tokens");
-    let non_cached_input = input.saturating_sub(cached_input);
+    let reported_total = get_u64(value, "total_tokens");
+    let non_cached_input = if cache_creation_input > 0
+        && reported_total > 0
+        && input.saturating_add(output) == reported_total
+    {
+        input
+            .saturating_sub(cached_input)
+            .saturating_sub(cache_creation_input)
+    } else {
+        input.saturating_sub(cached_input)
+    };
 
     Usage {
         input: non_cached_input,
         cached_input,
-        cache_creation_input: 0,
-        cache_creation_input_5m: 0,
+        cache_creation_input,
+        cache_creation_input_5m: cache_creation_input,
         cache_creation_input_1h: 0,
         output,
         reasoning_output,
-        total: non_cached_input + cached_input + output + reasoning_output,
+        total: non_cached_input + cached_input + cache_creation_input + output + reasoning_output,
     }
 }
 
@@ -342,6 +353,39 @@ mod tests {
         assert_eq!(usage.output, 30);
         assert_eq!(usage.reasoning_output, 40);
         assert_eq!(usage.computed_total(), 170);
+    }
+
+    #[test]
+    fn reads_codex_cache_write_input_tokens_both_included_and_separate() {
+        let included = codex_usage(&json!({
+            "input_tokens": 100,
+            "cached_input_tokens": 20,
+            "cache_write_input_tokens": 30,
+            "output_tokens": 10,
+            "total_tokens": 110
+        }));
+
+        assert_eq!(included.input, 50);
+        assert_eq!(included.cached_input, 20);
+        assert_eq!(included.cache_creation_input, 30);
+        assert_eq!(included.cache_creation_input_5m, 30);
+        assert_eq!(included.cache_creation_input_1h, 0);
+        assert_eq!(included.computed_total(), 110);
+
+        let separate = codex_usage(&json!({
+            "input_tokens": 100,
+            "cached_input_tokens": 20,
+            "cache_write_input_tokens": 30,
+            "output_tokens": 10,
+            "total_tokens": 140
+        }));
+
+        assert_eq!(separate.input, 80);
+        assert_eq!(separate.cached_input, 20);
+        assert_eq!(separate.cache_creation_input, 30);
+        assert_eq!(separate.cache_creation_input_5m, 30);
+        assert_eq!(separate.cache_creation_input_1h, 0);
+        assert_eq!(separate.computed_total(), 140);
     }
 
     #[test]

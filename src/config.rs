@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub const DEFAULT_DATA_FILE: &str = "data/tokencheck.json";
 pub const DEFAULT_LIMIT: usize = 20;
@@ -14,6 +15,8 @@ pub struct AppConfig {
     pub language: Language,
     pub source: SourcePreference,
     pub data_file: PathBuf,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub machine: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_path")]
     pub pricing_file: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_optional_path")]
@@ -22,6 +25,18 @@ pub struct AppConfig {
     pub obsidian_dashboard_file: Option<PathBuf>,
     pub limit: usize,
     pub heatmap_months: usize,
+}
+
+fn deserialize_optional_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty()))
 }
 
 fn deserialize_optional_path<'de, D>(
@@ -40,6 +55,7 @@ impl Default for AppConfig {
             language: Language::default(),
             source: SourcePreference::default(),
             data_file: PathBuf::from(DEFAULT_DATA_FILE),
+            machine: None,
             pricing_file: None,
             obsidian_snapshot_file: None,
             obsidian_dashboard_file: None,
@@ -171,6 +187,10 @@ fn load_or_default_from(path: &Path) -> Result<AppConfig> {
     if config.data_file.as_os_str().is_empty() {
         config.data_file = PathBuf::from(DEFAULT_DATA_FILE);
     }
+    config.machine = config
+        .machine
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     if config
         .pricing_file
         .as_ref()
@@ -220,9 +240,70 @@ fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("HOME is not set; pass --home explicitly"))
 }
 
+pub fn resolve_machine_name(configured: Option<&str>) -> String {
+    if let Ok(env_machine) = env::var("TOKENCHECK_MACHINE") {
+        let trimmed = env_machine.trim();
+        if !trimmed.is_empty() {
+            return sanitize_machine_name(trimmed);
+        }
+    }
+    if let Some(configured) = configured {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return sanitize_machine_name(trimmed);
+        }
+    }
+    if let Some(host) = system_hostname() {
+        return sanitize_machine_name(&host);
+    }
+    String::from("local")
+}
+
+fn system_hostname() -> Option<String> {
+    if let Ok(output) = Command::new("hostname").arg("-s").output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_machine_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let truncated: String = trimmed.chars().take(48).collect();
+    let final_slug = truncated.trim_matches('-');
+    if final_slug.is_empty() {
+        String::from("local")
+    } else {
+        final_slug.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, Language, SourcePreference, DEFAULT_DATA_FILE};
+    use super::{sanitize_machine_name, AppConfig, Language, SourcePreference, DEFAULT_DATA_FILE};
 
     #[test]
     fn defaults_are_stable() {
@@ -230,6 +311,7 @@ mod tests {
         assert_eq!(config.language, Language::En);
         assert_eq!(config.source, SourcePreference::All);
         assert_eq!(config.data_file.to_string_lossy(), DEFAULT_DATA_FILE);
+        assert_eq!(config.machine, None);
         assert_eq!(config.pricing_file, None);
         assert_eq!(config.obsidian_snapshot_file, None);
         assert_eq!(config.obsidian_dashboard_file, None);
@@ -321,5 +403,24 @@ mod tests {
 
         assert_eq!(config.obsidian_snapshot_file, None);
         assert_eq!(config.obsidian_dashboard_file, None);
+    }
+
+    #[test]
+    fn empty_machine_uses_none_and_sanitizes_machine_names() {
+        let config = serde_json::from_str::<AppConfig>(r#"{"machine":"   "}"#).unwrap();
+        assert_eq!(config.machine, None);
+
+        let named = serde_json::from_str::<AppConfig>(r#"{"machine":" MacBook Pro "}"#).unwrap();
+        assert_eq!(named.machine.as_deref(), Some("MacBook Pro"));
+
+        assert_eq!(
+            sanitize_machine_name("MacBook-Pro.local"),
+            "macbook-pro-local"
+        );
+        assert_eq!(
+            sanitize_machine_name("  Ethan's Mac mini / 1 "),
+            "ethan-s-mac-mini-1"
+        );
+        assert_eq!(sanitize_machine_name("...///"), "local");
     }
 }

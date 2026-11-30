@@ -78,6 +78,22 @@ pub fn unpriced_models<'a>(events: impl Iterator<Item = &'a UsageEvent>) -> Vec<
     Pricing::default().unpriced_models(events)
 }
 
+pub fn normalized_usage(event: &UsageEvent) -> Usage {
+    let mut usage = event.usage.clone();
+    if usage_accounting(event) == UsageAccounting::CachedInputSubset {
+        usage.input = usage.input.saturating_sub(usage.cached_input);
+    }
+    usage
+}
+
+pub fn prompt_tokens(event: &UsageEvent) -> u64 {
+    let usage = normalized_usage(event);
+    usage
+        .input
+        .saturating_add(usage.cached_input)
+        .saturating_add(usage.cache_creation_input)
+}
+
 impl Pricing {
     pub fn load(path: &Path) -> Result<Self> {
         let content =
@@ -199,8 +215,8 @@ impl TokenPrices {
         Self {
             input,
             cached_input,
-            cache_creation_5m: 0.0,
-            cache_creation_1h: 0.0,
+            cache_creation_5m: input,
+            cache_creation_1h: input,
             output,
         }
     }
@@ -230,10 +246,18 @@ impl TokenPrices {
             UsageAccounting::CachedInputSubset => usage.input.saturating_sub(usage.cached_input),
             UsageAccounting::CachedInputSeparate => usage.input,
         };
+        let unattributed_cache_creation = usage.cache_creation_input.saturating_sub(
+            usage
+                .cache_creation_input_5m
+                .saturating_add(usage.cache_creation_input_1h),
+        );
+        let cache_creation_5m = usage
+            .cache_creation_input_5m
+            .saturating_add(unattributed_cache_creation);
         let output_tokens = usage.output + usage.reasoning_output;
         cost_component(input_tokens, self.input)
             + cost_component(usage.cached_input, self.cached_input)
-            + cost_component(usage.cache_creation_input_5m, self.cache_creation_5m)
+            + cost_component(cache_creation_5m, self.cache_creation_5m)
             + cost_component(usage.cache_creation_input_1h, self.cache_creation_1h)
             + cost_component(output_tokens, self.output)
     }
@@ -287,7 +311,9 @@ fn is_legacy_codex_usage_event(event: &UsageEvent) -> bool {
 
 fn prompt_tokens_for_tier(usage: &Usage, accounting: UsageAccounting) -> u64 {
     match accounting {
-        UsageAccounting::CachedInputSubset => usage.input + usage.cache_creation_input,
+        UsageAccounting::CachedInputSubset => {
+            usage.input.max(usage.cached_input) + usage.cache_creation_input
+        }
         UsageAccounting::CachedInputSeparate => {
             usage.input + usage.cached_input + usage.cache_creation_input
         }
@@ -575,7 +601,7 @@ fn cost_component(tokens: u64, dollars_per_million: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_cost, unpriced_model_warnings, Pricing};
+    use super::{event_cost, normalized_usage, prompt_tokens, unpriced_model_warnings, Pricing};
     use crate::model::{Source, Usage, UsageEvent};
 
     #[test]
@@ -911,6 +937,72 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("invalid input"));
+    }
+
+    #[test]
+    fn bills_unattributed_cache_creation_tokens_for_anthropic_and_standard_models() {
+        let anthropic_cost = event_cost(&event(
+            Source::Claude,
+            "claude-sonnet-4.6",
+            Usage {
+                input: 1_000_000,
+                cache_creation_input: 1_000_000,
+                output: 100_000,
+                total: 2_100_000,
+                ..Usage::default()
+            },
+        ));
+        let standard_cost = event_cost(&event(
+            Source::KimiCode,
+            "kimi-k2.6",
+            Usage {
+                input: 1_000_000,
+                cached_input: 1_000_000,
+                cache_creation_input: 1_000_000,
+                output: 1_000_000,
+                total: 4_000_000,
+                ..Usage::default()
+            },
+        ));
+
+        assert_eq!(format!("{:.2}", anthropic_cost.usd), "8.25");
+        assert_eq!(format!("{:.2}", standard_cost.usd), "6.06");
+    }
+
+    #[test]
+    fn normalizes_usage_and_prompt_tokens_for_legacy_and_split_events() {
+        let legacy = legacy_codex_event(
+            "openai/gpt-5.4",
+            Usage {
+                input: 1_000,
+                cached_input: 800,
+                cache_creation_input: 50,
+                output: 100,
+                total: 1_150,
+                ..Usage::default()
+            },
+        );
+        let legacy_normalized = normalized_usage(&legacy);
+        assert_eq!(legacy_normalized.input, 200);
+        assert_eq!(legacy_normalized.cached_input, 800);
+        assert_eq!(prompt_tokens(&legacy), 1_050);
+
+        let split = event(
+            Source::Codex,
+            "openai/gpt-5.4",
+            Usage {
+                input: 200,
+                cached_input: 800,
+                cache_creation_input: 50,
+                output: 100,
+                total: 1_150,
+                ..Usage::default()
+            },
+        );
+        let split_normalized = normalized_usage(&split);
+        assert_eq!(split_normalized.input, 200);
+        assert_eq!(split_normalized.cached_input, 800);
+        assert_eq!(prompt_tokens(&split), 1_050);
     }
 
     fn event(source: Source, model: &str, usage: Usage) -> UsageEvent {

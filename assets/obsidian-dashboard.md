@@ -24,14 +24,221 @@ function inferHomePath() {
 
 const homePath = (configuredHomePath || inferHomePath()).replace(/\\/g, "/").replace(/\/+$/, "");
 
-function tokenTotal(usage = {}) {
-  return usage.total || (
-    (usage.input ?? 0) +
-    (usage.cached_input ?? 0) +
-    (usage.cache_creation_input ?? 0) +
-    (usage.output ?? 0) +
-    (usage.reasoning_output ?? 0)
-  );
+function isLegacyCodexEvent(event = {}) {
+  return String(event.source ?? "").toLowerCase() === "codex"
+    && Boolean(event.session_id)
+    && event.event_id === event.session_id;
+}
+
+function usagePromptParts(event = {}) {
+  const u = event.usage ?? {};
+  const cached = u.cached_input ?? 0;
+  const cacheWrite = u.cache_creation_input ?? 0;
+  const rawInput = u.input ?? 0;
+  const uncachedInput = isLegacyCodexEvent(event) ? Math.max(0, rawInput - cached) : rawInput;
+  const promptTotal = uncachedInput + cached + cacheWrite;
+  return { uncachedInput, cached, cacheWrite, promptTotal };
+}
+
+function tokenTotal(usage = {}, event = null) {
+  if (usage.total) return usage.total;
+  const { promptTotal } = event
+    ? usagePromptParts(event)
+    : { promptTotal: (usage.input ?? 0) + (usage.cached_input ?? 0) + (usage.cache_creation_input ?? 0) };
+  return promptTotal + (usage.output ?? 0) + (usage.reasoning_output ?? 0);
+}
+
+async function loadSnapshotBundle(basePath) {
+  const normBase = String(basePath ?? "").replace(/\\/g, "/");
+  const slash = normBase.lastIndexOf("/");
+  const dir = slash === -1 ? "" : normBase.slice(0, slash);
+  const baseName = slash === -1 ? normBase : normBase.slice(slash + 1);
+  const dot = baseName.lastIndexOf(".");
+  const stem = dot === -1 ? baseName : baseName.slice(0, dot);
+  const ext = dot === -1 ? "" : baseName.slice(dot);
+
+  let discovered = [];
+  let hasBase = false;
+  try {
+    if (typeof app?.vault?.adapter?.list === "function") {
+      const listed = await app.vault.adapter.list(dir);
+      for (const rawFile of listed?.files ?? []) {
+        const f = String(rawFile).replace(/\\/g, "/").replace(/^\.\//, "");
+        const inDir = slash === -1
+          ? !f.includes("/")
+          : f.startsWith(`${dir}/`) && !f.slice(dir.length + 1).includes("/");
+        if (!inDir) continue;
+        const name = slash === -1 ? f : f.slice(dir.length + 1);
+        if (name === baseName) {
+          hasBase = true;
+        } else if (name.startsWith(`${stem}.`) && (!ext || name.endsWith(ext))) {
+          const shard = ext ? name.slice(stem.length + 1, name.length - ext.length) : name.slice(stem.length + 1);
+          if (shard && !shard.includes(".") && shard !== "tmp") {
+            discovered.push({ path: f, machine: shard });
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  discovered.sort((a, b) => a.machine.localeCompare(b.machine));
+  const files = [];
+  if (hasBase || discovered.length === 0) {
+    files.push({
+      path: normBase,
+      machine: discovered.length > 0 ? "Legacy" : "Local",
+    });
+  }
+  files.push(...discovered);
+
+  const cacheKey = `${normBase}|${files.map((f) => f.path).join(",")}`;
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const cache = (g.__tkcSnapshotCache = g.__tkcSnapshotCache ?? new Map());
+  const cached = cache.get(normBase);
+  if (cached && cached.key === cacheKey && Date.now() - cached.ts < 3000) {
+    return cached.promise;
+  }
+
+  const promise = (async () => {
+    const computedTotal = (u = {}) =>
+      u.total || ((u.input ?? 0) + (u.cached_input ?? 0) + (u.cache_creation_input ?? 0) + (u.output ?? 0) + (u.reasoning_output ?? 0));
+    const unattrWrite = (u = {}) =>
+      Math.max(0, (u.cache_creation_input ?? 0) - ((u.cache_creation_input_5m ?? 0) + (u.cache_creation_input_1h ?? 0)));
+    const shouldUpgrade = (existing, incoming) => {
+      const et = computedTotal(existing.usage);
+      const it = computedTotal(incoming.usage);
+      if (it !== et) return it > et;
+      const eu = existing.usage ?? {};
+      const iu = incoming.usage ?? {};
+      const eUn = unattrWrite(eu);
+      const iUn = unattrWrite(iu);
+      return (eUn > 0 && iUn < eUn)
+        || (iu.cache_creation_input_1h ?? 0) > (eu.cache_creation_input_1h ?? 0)
+        || (iu.cached_input ?? 0) > (eu.cached_input ?? 0)
+        || (iu.cache_creation_input ?? 0) > (eu.cache_creation_input ?? 0);
+    };
+    const isSplitCodex = (e = {}) =>
+      String(e.source ?? "").toLowerCase() === "codex"
+      && Boolean(e.session_id)
+      && String(e.event_id ?? "").startsWith(`${e.session_id}:token_count:`);
+    const usageFallbackId = (e = {}) =>
+      `${e.source}:${e.session_id}:${e.date}:${e.project}:${e.model}:${computedTotal(e.usage)}`;
+    const toolFallbackId = (e = {}) =>
+      `${e.source}:${e.date}:${e.project}:${e.tool}`;
+
+    const sessionMap = new Map();
+    const usageMap = new Map();
+    const toolMap = new Map();
+    const byMachine = new Map();
+    const machines = [];
+    let loadedCount = 0;
+    let firstErr = null;
+
+    for (const entry of files) {
+      let parsed;
+      try {
+        const raw = await app.vault.adapter.read(entry.path);
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        continue;
+      }
+      loadedCount += 1;
+      const machineData = {
+        sessions: parsed.sessions ?? [],
+        usage_events: parsed.usage_events ?? [],
+        tool_events: parsed.tool_events ?? [],
+      };
+      byMachine.set(entry.machine, machineData);
+      machines.push(entry.machine);
+
+      for (const s of machineData.sessions) {
+        const k = `${s.source}:${s.session_id}`;
+        if (!sessionMap.has(k)) sessionMap.set(k, s);
+      }
+
+      const splitSessions = new Set();
+      for (const e of machineData.usage_events) {
+        if (isSplitCodex(e)) splitSessions.add(e.session_id);
+      }
+      if (splitSessions.size > 0) {
+        for (const [k, existing] of usageMap.entries()) {
+          if (isLegacyCodexEvent(existing) && splitSessions.has(existing.session_id)) {
+            usageMap.delete(k);
+          }
+        }
+      }
+
+      for (const e of machineData.usage_events) {
+        const eid = e.event_id || usageFallbackId(e);
+        const k = `${e.source}:${eid}`;
+        const existing = usageMap.get(k);
+        if (!existing || shouldUpgrade(existing, e)) {
+          usageMap.set(k, e);
+        }
+      }
+
+      for (const e of machineData.tool_events) {
+        const eid = e.event_id || toolFallbackId(e);
+        const k = `${e.source}:${eid}`;
+        if (!toolMap.has(k)) toolMap.set(k, e);
+      }
+    }
+
+    if (loadedCount === 0) {
+      throw firstErr ?? new Error(`No snapshot files found for ${basePath}`);
+    }
+
+    return {
+      merged: {
+        sessions: [...sessionMap.values()],
+        usage_events: [...usageMap.values()],
+        tool_events: [...toolMap.values()],
+      },
+      byMachine,
+      machines,
+      shardCount: discovered.length,
+      fileCount: loadedCount,
+    };
+  })();
+
+  promise.catch(() => cache.delete(normBase));
+  cache.set(normBase, { key: cacheKey, ts: Date.now(), promise });
+  return promise;
+}
+
+function currentMachine(bundle, basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const map = (g.__tkcSelectedMachines = g.__tkcSelectedMachines ?? {});
+  const selected = map[basePath] ?? "all";
+  return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") {
+        g.removeEventListener("tkc-machine-change", listener);
+      }
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) {
+      renderFn(currentMachine(bundle, basePath));
+    }
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") {
+    g.addEventListener("tkc-machine-change", listener);
+  }
+  renderFn(currentMachine(bundle, basePath));
 }
 
 function compact(value) {
@@ -142,231 +349,194 @@ const SOURCE_META = {
   antigravity: { label: "Antigravity", dark: "#c084fc", light: "#9333ea" },
 };
 
+(typeof window !== "undefined" ? window : globalThis).__tkcHelpers = { loadSnapshotBundle };
+
 try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
-  const sessions = data.sessions ?? [];
-  const usageEvents = data.usage_events ?? [];
-  const toolEvents = data.tool_events ?? [];
+  const bundle = await loadSnapshotBundle(snapshotPath);
+  const g = typeof window !== "undefined" ? window : globalThis;
   const dark = document.body.classList.contains("theme-dark");
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const recent14Keys = [];
-  for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
+  const renderSummary = (selectedMachine) => {
+    dv.container.innerHTML = "";
+    const data = selectBundleData(bundle, selectedMachine);
+    const sessions = data.sessions ?? [];
+    const usageEvents = data.usage_events ?? [];
+    const toolEvents = data.tool_events ?? [];
 
-  let totalTokens = 0;
-  let inputTokens = 0;
-  let cachedTokens = 0;
-  let cacheWriteTokens = 0;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const recent14Keys = [];
+    for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
 
-  const activeDates = new Set();
-  const agentMap = new Map();
-
-  for (const event of usageEvents) {
-    const u = event.usage ?? {};
-    const t = tokenTotal(u);
-    totalTokens += t;
-    inputTokens += u.input ?? 0;
-    cachedTokens += u.cached_input ?? 0;
-    cacheWriteTokens += u.cache_creation_input ?? 0;
-    if (event.date && event.date !== "unknown") activeDates.add(event.date);
-
-    const src = String(event.source ?? "unknown").toLowerCase();
-    const entry = agentMap.get(src) ?? { tokens: 0, sessions: new Set(), byDay: new Map() };
-    entry.tokens += t;
-    if (event.session_id) entry.sessions.add(event.session_id);
-    if (event.date && event.date !== "unknown") {
-      entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+    const modelCacheStats = new Map();
+    for (const event of usageEvents) {
+      const src = String(event.source ?? "unknown").toLowerCase();
+      const mName = modelName(event.model) || "unknown";
+      const mKey = `${src}::${mName}`;
+      const { cached, cacheWrite, promptTotal } = usagePromptParts(event);
+      const stat = modelCacheStats.get(mKey) ?? { cached: 0, write: 0, prompt: 0 };
+      stat.cached += cached;
+      stat.write += cacheWrite;
+      stat.prompt += promptTotal;
+      modelCacheStats.set(mKey, stat);
     }
-    agentMap.set(src, entry);
-  }
 
-  for (const session of sessions) {
-    const src = String(session.source ?? "unknown").toLowerCase();
-    if (agentMap.has(src) && session.session_id) {
-      agentMap.get(src).sessions.add(session.session_id);
+    let totalTokens = 0;
+    let cachedTokens = 0;
+    let promptTokens = 0;
+    let reportedPromptTokens = 0;
+    let reportedCachedTokens = 0;
+    let unreportedPromptTokens = 0;
+    const unreportedModels = new Set();
+
+    const activeDates = new Set();
+    const agentMap = new Map();
+
+    for (const event of usageEvents) {
+      const t = tokenTotal(event.usage, event);
+      const { cached, promptTotal } = usagePromptParts(event);
+      totalTokens += t;
+      cachedTokens += cached;
+      promptTokens += promptTotal;
+      if (event.date && event.date !== "unknown") activeDates.add(event.date);
+
+      const src = String(event.source ?? "unknown").toLowerCase();
+      const mName = modelName(event.model) || "unknown";
+      const mKey = `${src}::${mName}`;
+      const mStat = modelCacheStats.get(mKey);
+      const hasCacheTelemetry = Boolean(mStat && (mStat.cached > 0 || mStat.write > 0));
+      if (hasCacheTelemetry) {
+        reportedPromptTokens += promptTotal;
+        reportedCachedTokens += cached;
+      } else if (promptTotal > 0) {
+        unreportedPromptTokens += promptTotal;
+        unreportedModels.add(mKey);
+      }
+
+      const entry = agentMap.get(src) ?? {
+        tokens: 0,
+        cached: 0,
+        prompt: 0,
+        reportedCached: 0,
+        reportedPrompt: 0,
+        unreportedPrompt: 0,
+        sessions: new Set(),
+        byDay: new Map(),
+      };
+      entry.tokens += t;
+      entry.cached += cached;
+      entry.prompt += promptTotal;
+      if (hasCacheTelemetry) {
+        entry.reportedCached += cached;
+        entry.reportedPrompt += promptTotal;
+      } else {
+        entry.unreportedPrompt += promptTotal;
+      }
+      if (event.session_id) entry.sessions.add(event.session_id);
+      if (event.date && event.date !== "unknown") {
+        entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+      }
+      agentMap.set(src, entry);
     }
-  }
 
-  const sortedDates = [...activeDates].sort();
-  const dateSpan = sortedDates.length > 0
-    ? `${sortedDates[0]} – ${sortedDates[sortedDates.length - 1]}`
-    : "No active dates";
+    for (const session of sessions) {
+      const src = String(session.source ?? "unknown").toLowerCase();
+      if (agentMap.has(src) && session.session_id) {
+        agentMap.get(src).sessions.add(session.session_id);
+      }
+    }
 
-  const projectCount = new Set(
-    [...sessions, ...usageEvents].map((item) => item.project).filter((value) => value && value !== "unknown")
-  ).size;
-  const modelCount = new Set(
-    [...sessions, ...usageEvents].map(modelKey).filter(Boolean)
-  ).size;
+    const sortedDates = [...activeDates].sort();
+    const dateSpan = sortedDates.length > 0
+      ? `${sortedDates[0]} – ${sortedDates[sortedDates.length - 1]}`
+      : "No active dates";
 
-  const promptDenominator = inputTokens + cachedTokens + cacheWriteTokens;
-  const cacheHitRate = promptDenominator > 0 ? (cachedTokens / promptDenominator) * 100 : 0;
+    const projectCount = new Set(
+      [...sessions, ...usageEvents].map((item) => item.project).filter((value) => value && value !== "unknown")
+    ).size;
+    const modelCount = new Set(
+      [...sessions, ...usageEvents].map(modelKey).filter(Boolean)
+    ).size;
 
-  const border = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
-  const surface = dark
-    ? "linear-gradient(135deg, rgba(88, 166, 255, 0.07) 0%, rgba(192, 132, 252, 0.05) 55%, var(--background-secondary) 100%)"
-    : "linear-gradient(135deg, rgba(37, 99, 235, 0.05) 0%, rgba(147, 51, 234, 0.04) 55%, var(--background-secondary) 100%)";
+    const cacheHitRate = promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0;
+    const reportedHitRate = reportedPromptTokens > 0 ? (reportedCachedTokens / reportedPromptTokens) * 100 : 0;
+    const unreportedShare = promptTokens > 0 ? (unreportedPromptTokens / promptTokens) * 100 : 0;
 
-  const summary = appendElement(dv.container, "div", "", {
-    attrs: { "aria-label": "Token usage summary" },
-    style: {
-      display: "flex",
-      flexDirection: "column",
-      gap: "0.9rem",
-      margin: "0.5rem 0 1.5rem",
-    },
-  });
+    const border = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
+    const surface = dark
+      ? "linear-gradient(135deg, rgba(88, 166, 255, 0.07) 0%, rgba(192, 132, 252, 0.05) 55%, var(--background-secondary) 100%)"
+      : "linear-gradient(135deg, rgba(37, 99, 235, 0.05) 0%, rgba(147, 51, 234, 0.04) 55%, var(--background-secondary) 100%)";
 
-  // Hero Card
-  const hero = appendElement(summary, "div", "", {
-    style: {
-      padding: "1.25rem 1.35rem 1.15rem",
-      borderRadius: "12px",
-      border: `1px solid ${border}`,
-      background: surface,
-    },
-  });
-
-  const heroTop = appendElement(hero, "div", "", {
-    style: {
-      display: "flex",
-      flexWrap: "wrap",
-      alignItems: "center",
-      justifyContent: "space-between",
-      gap: "0.5rem",
-    },
-  });
-  appendElement(heroTop, "div", "TOTAL TOKENS CONSUMED", {
-    style: {
-      color: "var(--text-muted)",
-      fontSize: "0.7rem",
-      fontWeight: "700",
-      letterSpacing: "0.08em",
-    },
-  });
-
-  const badges = appendElement(heroTop, "div", "", {
-    style: { display: "flex", flexWrap: "wrap", gap: "0.4rem", alignItems: "center" },
-  });
-  if (cacheHitRate > 0) {
-    appendElement(badges, "span", `Cache Hit ${cacheHitRate.toFixed(1)}%`, {
+    const summary = appendElement(dv.container, "div", "", {
+      attrs: { "aria-label": "Token usage summary" },
       style: {
-        padding: "0.18rem 0.55rem",
-        borderRadius: "999px",
-        fontSize: "0.7rem",
-        fontWeight: "600",
-        fontVariantNumeric: "tabular-nums",
-        color: dark ? "#7ee787" : "#15803d",
-        background: dark ? "rgba(46, 160, 67, 0.16)" : "rgba(22, 163, 74, 0.12)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "0.9rem",
+        margin: "0.5rem 0 1.5rem",
       },
     });
-  }
-  appendElement(badges, "span", dateSpan, {
-    style: {
-      padding: "0.18rem 0.55rem",
-      borderRadius: "999px",
-      fontSize: "0.7rem",
-      fontWeight: "500",
-      fontVariantNumeric: "tabular-nums",
-      color: "var(--text-muted)",
-      background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-    },
-  });
 
-  const heroValueRow = appendElement(hero, "div", "", {
-    style: {
-      display: "flex",
-      flexWrap: "wrap",
-      alignItems: "baseline",
-      gap: "0.65rem",
-      marginTop: "0.45rem",
-    },
-  });
-  appendElement(heroValueRow, "div", compact(totalTokens), {
-    attrs: { "aria-label": `${number.format(totalTokens)} tokens` },
-    style: {
-      color: "var(--text-normal)",
-      fontSize: "2.45rem",
-      fontWeight: "750",
-      letterSpacing: "-0.03em",
-      fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.08",
-    },
-  });
-  appendElement(heroValueRow, "div", `${number.format(totalTokens)} tokens`, {
-    style: {
-      color: "var(--text-faint)",
-      fontSize: "0.8rem",
-      fontFamily: "var(--font-monospace)",
-      fontVariantNumeric: "tabular-nums",
-    },
-  });
+    if (bundle.machines.length > 1) {
+      const machineRow = appendElement(summary, "div", "", {
+        attrs: { role: "tablist", "aria-label": "Machine filter" },
+        style: {
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: "0.35rem",
+        },
+      });
+      const options = [["all", "All"], ...bundle.machines.map((m) => [m, m])];
+      for (const [id, label] of options) {
+        const isActive = selectedMachine === id;
+        const btn = appendElement(machineRow, "button", label, {
+          attrs: { role: "tab", "aria-selected": String(isActive) },
+          style: {
+            border: `1px solid ${isActive ? (dark ? "#58a6ff" : "#2563eb") : border}`,
+            padding: "0.2rem 0.62rem",
+            borderRadius: "999px",
+            fontSize: "0.7rem",
+            fontFamily: "var(--font-monospace)",
+            fontWeight: "650",
+            cursor: "pointer",
+            background: isActive ? (dark ? "rgba(88, 166, 255, 0.18)" : "rgba(37, 99, 235, 0.12)") : "var(--background-secondary)",
+            color: isActive ? (dark ? "#93c5fd" : "#1d4ed8") : "var(--text-muted)",
+            transition: "background 120ms ease, color 120ms ease, border-color 120ms ease",
+          },
+        });
+        btn.addEventListener("click", () => {
+          const map = (g.__tkcSelectedMachines = g.__tkcSelectedMachines ?? {});
+          map[snapshotPath] = id;
+          if (typeof g.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            g.dispatchEvent(new CustomEvent("tkc-machine-change", { detail: { snapshotPath, machine: id } }));
+          } else {
+            renderSummary(id);
+          }
+        });
+      }
+    }
 
-  // KPI Grid
-  const summaryGrid = appendElement(summary, "div", "", {
-    style: {
-      display: "grid",
-      gridTemplateColumns: "repeat(auto-fit, minmax(124px, 1fr))",
-      gap: "0.6rem",
-    },
-  });
-  const avgPerDay = activeDates.size > 0 ? Math.round(totalTokens / activeDates.size) : 0;
-  [
-    ["Sessions", number.format(sessions.length), `${activeDates.size} active days`],
-    ["Usage Events", number.format(usageEvents.length), `${compact(avgPerDay)} / day`],
-    ["Tool Calls", number.format(toolEvents.length), "recorded calls"],
-    ["Projects", number.format(projectCount), "tracked paths"],
-    ["Models", number.format(modelCount), "distinct models"],
-  ].forEach(([label, value, sub]) => {
-    const metric = appendElement(summaryGrid, "div", "", {
+    // Hero Card
+    const hero = appendElement(summary, "div", "", {
       style: {
-        minWidth: "0",
-        padding: "0.8rem 0.9rem",
-        borderRadius: "10px",
+        padding: "1.25rem 1.35rem 1.15rem",
+        borderRadius: "12px",
         border: `1px solid ${border}`,
-        background: "var(--background-secondary)",
+        background: surface,
       },
     });
-    appendElement(metric, "div", label, {
-      style: {
-        color: "var(--text-muted)",
-        fontSize: "0.72rem",
-        fontWeight: "600",
-        lineHeight: "1.3",
-      },
-    });
-    appendElement(metric, "div", value, {
-      style: {
-        marginTop: "0.3rem",
-        color: "var(--text-normal)",
-        fontSize: "1.22rem",
-        fontWeight: "700",
-        fontVariantNumeric: "tabular-nums",
-        lineHeight: "1.2",
-      },
-    });
-    appendElement(metric, "div", sub, {
-      style: {
-        marginTop: "0.2rem",
-        color: "var(--text-faint)",
-        fontSize: "0.68rem",
-        fontVariantNumeric: "tabular-nums",
-      },
-    });
-  });
 
-  // S1: Agent Sparkline Bento Cards
-  const rankedAgents = [...agentMap.entries()]
-    .filter(([, info]) => info.tokens > 0)
-    .sort((a, b) => b[1].tokens - a[1].tokens);
-
-  if (rankedAgents.length > 0) {
-    const agentWrap = appendElement(summary, "div", "", {
-      style: { display: "flex", flexDirection: "column", gap: "0.55rem" },
+    const heroTop = appendElement(hero, "div", "", {
+      style: {
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "0.5rem",
+      },
     });
-    appendElement(agentWrap, "div", "BY AGENT · 14D SPARKLINE", {
+    appendElement(heroTop, "div", "TOTAL TOKENS CONSUMED", {
       style: {
         color: "var(--text-muted)",
         fontSize: "0.7rem",
@@ -374,85 +544,256 @@ try {
         letterSpacing: "0.08em",
       },
     });
-    const agentGrid = appendElement(agentWrap, "div", "", {
+
+    const badges = appendElement(heroTop, "div", "", {
+      style: { display: "flex", flexWrap: "wrap", gap: "0.4rem", alignItems: "center" },
+    });
+    if (promptTokens > 0) {
+      const positiveHit = cacheHitRate > 0;
+      appendElement(badges, "span", `Cache Hit ${cacheHitRate.toFixed(1)}%`, {
+        attrs: {
+          "aria-label": `${compact(cachedTokens)} cached / ${compact(promptTokens)} prompt tokens`,
+        },
+        style: {
+          padding: "0.18rem 0.55rem",
+          borderRadius: "999px",
+          fontSize: "0.7rem",
+          fontWeight: "600",
+          fontVariantNumeric: "tabular-nums",
+          color: positiveHit ? (dark ? "#7ee787" : "#15803d") : "var(--text-muted)",
+          background: positiveHit
+            ? (dark ? "rgba(46, 160, 67, 0.16)" : "rgba(22, 163, 74, 0.12)")
+            : (dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)"),
+        },
+      });
+    }
+    if (unreportedPromptTokens > 0 && reportedPromptTokens > 0) {
+      appendElement(
+        badges,
+        "span",
+        `Reported ${reportedHitRate.toFixed(1)}% · ${unreportedShare.toFixed(1)}% no-cache`,
+        {
+          attrs: {
+            "aria-label": `${compact(unreportedPromptTokens)} prompt tokens across ${unreportedModels.size} models without cache telemetry`,
+          },
+          style: {
+            padding: "0.18rem 0.55rem",
+            borderRadius: "999px",
+            fontSize: "0.7rem",
+            fontWeight: "600",
+            fontVariantNumeric: "tabular-nums",
+            color: dark ? "#f2cc60" : "#b45309",
+            background: dark ? "rgba(242, 204, 96, 0.14)" : "rgba(217, 119, 6, 0.10)",
+          },
+        }
+      );
+    }
+    appendElement(badges, "span", dateSpan, {
       style: {
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
-        gap: "0.65rem",
+        padding: "0.18rem 0.55rem",
+        borderRadius: "999px",
+        fontSize: "0.7rem",
+        fontWeight: "500",
+        fontVariantNumeric: "tabular-nums",
+        color: "var(--text-muted)",
+        background: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
       },
     });
 
-    rankedAgents.forEach(([source, info], idx) => {
-      const meta = SOURCE_META[source] ?? { label: source, dark: "#8b949e", light: "#64748b" };
-      const accent = dark ? meta.dark : meta.light;
-      const sparkVals = recent14Keys.map((k) => info.byDay.get(k) ?? 0);
+    const heroValueRow = appendElement(hero, "div", "", {
+      style: {
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "baseline",
+        gap: "0.65rem",
+        marginTop: "0.45rem",
+      },
+    });
+    appendElement(heroValueRow, "div", compact(totalTokens), {
+      attrs: { "aria-label": `${number.format(totalTokens)} tokens` },
+      style: {
+        color: "var(--text-normal)",
+        fontSize: "2.45rem",
+        fontWeight: "750",
+        letterSpacing: "-0.03em",
+        fontVariantNumeric: "tabular-nums",
+        lineHeight: "1.08",
+      },
+    });
+    appendElement(heroValueRow, "div", `${number.format(totalTokens)} tokens`, {
+      style: {
+        color: "var(--text-faint)",
+        fontSize: "0.8rem",
+        fontFamily: "var(--font-monospace)",
+        fontVariantNumeric: "tabular-nums",
+      },
+    });
 
-      const card = appendElement(agentGrid, "div", "", {
+    // KPI Grid
+    const summaryGrid = appendElement(summary, "div", "", {
+      style: {
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(124px, 1fr))",
+        gap: "0.6rem",
+      },
+    });
+    const avgPerDay = activeDates.size > 0 ? Math.round(totalTokens / activeDates.size) : 0;
+    [
+      ["Sessions", number.format(sessions.length), `${activeDates.size} active days`],
+      ["Usage Events", number.format(usageEvents.length), `${compact(avgPerDay)} / day`],
+      ["Tool Calls", number.format(toolEvents.length), "recorded calls"],
+      ["Projects", number.format(projectCount), "tracked paths"],
+      ["Models", number.format(modelCount), "distinct models"],
+    ].forEach(([label, value, sub]) => {
+      const metric = appendElement(summaryGrid, "div", "", {
         style: {
-          padding: "0.9rem 1rem 0.75rem",
-          borderRadius: "12px",
+          minWidth: "0",
+          padding: "0.8rem 0.9rem",
+          borderRadius: "10px",
           border: `1px solid ${border}`,
-          background: "var(--background-primary)",
-          display: "flex",
-          flexDirection: "column",
-          gap: "0.45rem",
+          background: "var(--background-secondary)",
         },
       });
-      const head = appendElement(card, "div", "", {
-        style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" },
-      });
-      const nameWrap = appendElement(head, "div", "", {
-        style: { display: "inline-flex", alignItems: "center", gap: "0.4rem", minWidth: "0" },
-      });
-      appendElement(nameWrap, "span", "", {
-        style: { width: "9px", height: "9px", borderRadius: "3px", background: accent, flexShrink: "0" },
-      });
-      appendElement(nameWrap, "span", meta.label, {
-        style: { color: "var(--text-normal)", fontSize: "0.84rem", fontWeight: "650" },
-      });
-      appendElement(head, "span", percentage(info.tokens, totalTokens), {
+      appendElement(metric, "div", label, {
         style: {
           color: "var(--text-muted)",
           fontSize: "0.72rem",
-          fontFamily: "var(--font-monospace)",
-          fontVariantNumeric: "tabular-nums",
+          fontWeight: "600",
+          lineHeight: "1.3",
         },
       });
-
-      const mid = appendElement(card, "div", "", {
-        style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.5rem" },
-      });
-      appendElement(mid, "span", compact(info.tokens), {
+      appendElement(metric, "div", value, {
         style: {
+          marginTop: "0.3rem",
           color: "var(--text-normal)",
-          fontSize: "1.18rem",
-          fontWeight: "750",
+          fontSize: "1.22rem",
+          fontWeight: "700",
           fontVariantNumeric: "tabular-nums",
+          lineHeight: "1.2",
         },
       });
-      appendElement(mid, "span", `${number.format(info.sessions.size)} sessions`, {
+      appendElement(metric, "div", sub, {
         style: {
+          marginTop: "0.2rem",
           color: "var(--text-faint)",
-          fontSize: "0.7rem",
+          fontSize: "0.68rem",
           fontVariantNumeric: "tabular-nums",
         },
       });
-
-      const sparkBox = appendElement(card, "div", "", { style: { marginTop: "0.15rem" } });
-      sparkBox.innerHTML = sparklineSvg(sparkVals, accent, `tkc-ag-sp-${idx}`);
     });
-  }
 
-  appendElement(summary, "div", `Snapshot · ${displayPath(snapshotPath)}`, {
-    style: {
-      overflow: "hidden",
-      color: "var(--text-faint)",
-      fontSize: "0.72rem",
-      lineHeight: "1.4",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
-    },
-  });
+    // S1: Agent Sparkline Bento Cards
+    const rankedAgents = [...agentMap.entries()]
+      .filter(([, info]) => info.tokens > 0)
+      .sort((a, b) => b[1].tokens - a[1].tokens);
+
+    if (rankedAgents.length > 0) {
+      const agentWrap = appendElement(summary, "div", "", {
+        style: { display: "flex", flexDirection: "column", gap: "0.55rem" },
+      });
+      appendElement(agentWrap, "div", "BY AGENT · 14D SPARKLINE", {
+        style: {
+          color: "var(--text-muted)",
+          fontSize: "0.7rem",
+          fontWeight: "700",
+          letterSpacing: "0.08em",
+        },
+      });
+      const agentGrid = appendElement(agentWrap, "div", "", {
+        style: {
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
+          gap: "0.65rem",
+        },
+      });
+
+      rankedAgents.forEach(([source, info], idx) => {
+        const meta = SOURCE_META[source] ?? { label: source, dark: "#8b949e", light: "#64748b" };
+        const accent = dark ? meta.dark : meta.light;
+        const sparkVals = recent14Keys.map((k) => info.byDay.get(k) ?? 0);
+
+        const card = appendElement(agentGrid, "div", "", {
+          style: {
+            padding: "0.9rem 1rem 0.75rem",
+            borderRadius: "12px",
+            border: `1px solid ${border}`,
+            background: "var(--background-primary)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.45rem",
+          },
+        });
+        const head = appendElement(card, "div", "", {
+          style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" },
+        });
+        const nameWrap = appendElement(head, "div", "", {
+          style: { display: "inline-flex", alignItems: "center", gap: "0.4rem", minWidth: "0" },
+        });
+        appendElement(nameWrap, "span", "", {
+          style: { width: "9px", height: "9px", borderRadius: "3px", background: accent, flexShrink: "0" },
+        });
+        appendElement(nameWrap, "span", meta.label, {
+          style: { color: "var(--text-normal)", fontSize: "0.84rem", fontWeight: "650" },
+        });
+        appendElement(head, "span", percentage(info.tokens, totalTokens), {
+          style: {
+            color: "var(--text-muted)",
+            fontSize: "0.72rem",
+            fontFamily: "var(--font-monospace)",
+            fontVariantNumeric: "tabular-nums",
+          },
+        });
+
+        const mid = appendElement(card, "div", "", {
+          style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.5rem" },
+        });
+        appendElement(mid, "span", compact(info.tokens), {
+          style: {
+            color: "var(--text-normal)",
+            fontSize: "1.18rem",
+            fontWeight: "750",
+            fontVariantNumeric: "tabular-nums",
+          },
+        });
+        let agentHitLabel = `${number.format(info.sessions.size)} sessions`;
+        if (info.prompt > 0) {
+          const agentHit = (info.cached / info.prompt) * 100;
+          if (info.reportedPrompt > 0 && info.unreportedPrompt > 0) {
+            const repHit = (info.reportedCached / info.reportedPrompt) * 100;
+            agentHitLabel = `${number.format(info.sessions.size)} sess · ${agentHit.toFixed(1)}% hit (${repHit.toFixed(1)}% rep)`;
+          } else {
+            agentHitLabel = `${number.format(info.sessions.size)} sess · ${agentHit.toFixed(1)}% hit`;
+          }
+        }
+        appendElement(mid, "span", agentHitLabel, {
+          style: {
+            color: "var(--text-faint)",
+            fontSize: "0.7rem",
+            fontVariantNumeric: "tabular-nums",
+          },
+        });
+
+        const sparkBox = appendElement(card, "div", "", { style: { marginTop: "0.15rem" } });
+        sparkBox.innerHTML = sparklineSvg(sparkVals, accent, `tkc-ag-sp-${idx}`);
+      });
+    }
+
+    const shardSuffix = bundle.shardCount > 0
+      ? ` (+${bundle.shardCount} shard${bundle.shardCount === 1 ? "" : "s"} · ${selectedMachine === "all" ? "All machines" : selectedMachine})`
+      : "";
+    appendElement(summary, "div", `Snapshot · ${displayPath(snapshotPath)}${shardSuffix}`, {
+      style: {
+        overflow: "hidden",
+        color: "var(--text-faint)",
+        fontSize: "0.72rem",
+        lineHeight: "1.4",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+      },
+    });
+  };
+
+  mountMachineView(bundle, snapshotPath, renderSummary);
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -465,14 +806,66 @@ const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
 const number = new Intl.NumberFormat("en-US");
 const compactNumber = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
-function tokenTotal(usage = {}) {
-  return usage.total || (
-    (usage.input || 0) +
-    (usage.cached_input || 0) +
-    (usage.cache_creation_input || 0) +
-    (usage.output || 0) +
-    (usage.reasoning_output || 0)
-  );
+function isLegacyCodexEvent(event = {}) {
+  return String(event.source ?? "").toLowerCase() === "codex"
+    && Boolean(event.session_id)
+    && event.event_id === event.session_id;
+}
+
+function usagePromptParts(event = {}) {
+  const u = event.usage ?? {};
+  const cached = u.cached_input || 0;
+  const cacheWrite = u.cache_creation_input || 0;
+  const rawInput = u.input || 0;
+  const uncachedInput = isLegacyCodexEvent(event) ? Math.max(0, rawInput - cached) : rawInput;
+  const promptTotal = uncachedInput + cached + cacheWrite;
+  return { uncachedInput, cached, cacheWrite, promptTotal };
+}
+
+function tokenTotal(usage = {}, event = null) {
+  if (usage.total) return usage.total;
+  const { promptTotal } = event
+    ? usagePromptParts(event)
+    : { promptTotal: (usage.input || 0) + (usage.cached_input || 0) + (usage.cache_creation_input || 0) };
+  return promptTotal + (usage.output || 0) + (usage.reasoning_output || 0);
+}
+
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
 }
 
 function compact(value) {
@@ -521,28 +914,35 @@ function smoothPath(points) {
 }
 
 try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
-  const dailyTokens = new Map();
-  const dailyCached = new Map();
-  const dailySessions = new Map();
+  const bundle = await loadSnapshotBundle(snapshotPath);
 
-  for (const event of data.usage_events ?? []) {
-    if (!event.date || event.date === "unknown") continue;
-    dailyTokens.set(event.date, (dailyTokens.get(event.date) ?? 0) + tokenTotal(event.usage));
-    dailyCached.set(event.date, (dailyCached.get(event.date) ?? 0) + (event.usage?.cached_input ?? 0));
-  }
+  const renderRecentDays = (selectedMachine) => {
+    dv.container.innerHTML = "";
+    const data = selectBundleData(bundle, selectedMachine);
+    const dailyTokens = new Map();
+    const dailyCached = new Map();
+    const dailyPrompt = new Map();
+    const dailySessions = new Map();
 
-  for (const session of data.sessions ?? []) {
-    if (!session.date || session.date === "unknown") continue;
-    const ids = dailySessions.get(session.date) ?? new Set();
-    ids.add(`${session.source}:${session.session_id}`);
-    dailySessions.set(session.date, ids);
-  }
+    for (const event of data.usage_events ?? []) {
+      if (!event.date || event.date === "unknown") continue;
+      const { cached, promptTotal } = usagePromptParts(event);
+      dailyTokens.set(event.date, (dailyTokens.get(event.date) ?? 0) + tokenTotal(event.usage, event));
+      dailyCached.set(event.date, (dailyCached.get(event.date) ?? 0) + cached);
+      dailyPrompt.set(event.date, (dailyPrompt.get(event.date) ?? 0) + promptTotal);
+    }
 
-  if (dailyTokens.size === 0) {
-    dv.paragraph("No daily usage found.");
-  } else {
+    for (const session of data.sessions ?? []) {
+      if (!session.date || session.date === "unknown") continue;
+      const ids = dailySessions.get(session.date) ?? new Set();
+      ids.add(`${session.source}:${session.session_id}`);
+      dailySessions.set(session.date, ids);
+    }
+
+    if (dailyTokens.size === 0) {
+      dv.paragraph("No daily usage found.");
+      return;
+    }
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const rangeStart = addDays(today, -364);
@@ -559,6 +959,7 @@ try {
         inRange,
         tokens: inRange ? (dailyTokens.get(key) ?? 0) : 0,
         cached: inRange ? (dailyCached.get(key) ?? 0) : 0,
+        prompt: inRange ? (dailyPrompt.get(key) ?? 0) : 0,
         sessions: inRange ? (dailySessions.get(key)?.size ?? 0) : 0,
       });
     }
@@ -891,7 +1292,9 @@ try {
       const maxVal = Math.max(...slice.map((c) => c.tokens), 1);
       const sumVal = slice.reduce((s, c) => s + c.tokens, 0);
       const cachedSum = slice.reduce((s, c) => s + c.cached, 0);
-      const defaultSummary = `${windowDays}D · Total ${compact(sumVal)} · Cached ${compact(cachedSum)}`;
+      const promptSum = slice.reduce((s, c) => s + c.prompt, 0);
+      const windowHit = promptSum > 0 ? ` (${((cachedSum / promptSum) * 100).toFixed(1)}%)` : "";
+      const defaultSummary = `${windowDays}D · Total ${compact(sumVal)} · Cached ${compact(cachedSum)}${windowHit}`;
       trendReadout.textContent = defaultSummary;
 
       const W = 760, H = 195, padL = 46, padR = 14, padT = 16, padB = 26;
@@ -969,7 +1372,8 @@ try {
         dotC.setAttribute("cx", ptsCached[idx][0]);
         dotC.setAttribute("cy", ptsCached[idx][1]);
         dotC.setAttribute("opacity", "1");
-        trendReadout.textContent = `${c.key} · Total ${compact(c.tokens)} · Cached ${compact(c.cached)} · ${c.sessions} sess`;
+        const dayHit = c.prompt > 0 ? ` (${((c.cached / c.prompt) * 100).toFixed(1)}%)` : "";
+        trendReadout.textContent = `${c.key} · Total ${compact(c.tokens)} · Cached ${compact(c.cached)}${dayHit} · ${c.sessions} sess`;
       });
       overlay.addEventListener("mouseleave", () => {
         cross.setAttribute("opacity", "0");
@@ -997,7 +1401,9 @@ try {
     });
 
     renderSpline(activeDaysWindow);
-  }
+  };
+
+  mountMachineView(bundle, snapshotPath, renderRecentDays);
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1008,8 +1414,94 @@ try {
 ```dataviewjs
 const snapshotPath = "__TOKENCHECK_SNAPSHOT_PATH__";
 
-function tokenTotal(usage = {}) {
-  return usage.total || ((usage.input ?? 0) + (usage.cached_input ?? 0) + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0));
+function isLegacyCodexEvent(event = {}) {
+  return String(event.source ?? "").toLowerCase() === "codex"
+    && Boolean(event.session_id)
+    && event.event_id === event.session_id;
+}
+
+function tokenTotal(usage = {}, event = null) {
+  if (usage.total) return usage.total;
+  const cached = usage.cached_input ?? 0;
+  const rawInput = usage.input ?? 0;
+  const uncachedInput = event && isLegacyCodexEvent(event) ? Math.max(0, rawInput - cached) : rawInput;
+  return uncachedInput + cached + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0);
+}
+
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
+}
+
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
 }
 
 function modelName(model = "") {
@@ -1048,8 +1540,7 @@ const SOURCE_COLORS = {
 };
 
 try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
+  const bundle = await loadSnapshotBundle(snapshotPath);
   const dark = document.body.classList.contains("theme-dark");
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
   const trackBg = dark ? "rgba(255, 255, 255, 0.1)" : "rgba(15, 23, 42, 0.1)";
@@ -1059,27 +1550,31 @@ try {
     ? ["#58a6ff", "#56d364", "#c084fc", "#f2cc60", "#ff7b72", "#39c5cf", "#ffa657", "#db61a2"]
     : ["#2563eb", "#16a34a", "#9333ea", "#d97706", "#e11d48", "#0891b2", "#ea580c", "#db2777"];
 
-  const pairMap = new Map();
-  for (const event of data.usage_events ?? []) {
-    const src = String(event.source ?? "").trim().toLowerCase();
-    const model = modelName(event.model);
-    if (!src || !model || model.includes("unknown")) continue;
-    const key = `${src}::${model}`;
-    pairMap.set(key, (pairMap.get(key) ?? 0) + tokenTotal(event.usage));
-  }
+  const renderTopModels = (selectedMachine) => {
+    dv.container.innerHTML = "";
+    const data = selectBundleData(bundle, selectedMachine);
+    const pairMap = new Map();
+    for (const event of data.usage_events ?? []) {
+      const src = String(event.source ?? "").trim().toLowerCase();
+      const model = modelName(event.model);
+      if (!src || !model || model.includes("unknown")) continue;
+      const key = `${src}::${model}`;
+      pairMap.set(key, (pairMap.get(key) ?? 0) + tokenTotal(event.usage, event));
+    }
 
-  const allItems = [...pairMap.entries()]
-    .map(([key, tokens]) => {
-      const [source, model] = key.split("::");
-      return { source, model, tokens };
-    })
-    .filter((item) => item.tokens > 0)
-    .sort((a, b) => b.tokens - a.tokens);
+    const allItems = [...pairMap.entries()]
+      .map(([key, tokens]) => {
+        const [source, model] = key.split("::");
+        return { source, model, tokens };
+      })
+      .filter((item) => item.tokens > 0)
+      .sort((a, b) => b.tokens - a.tokens);
 
-  const total = allItems.reduce((sum, item) => sum + item.tokens, 0);
-  if (allItems.length === 0 || total <= 0) {
-    dv.paragraph("No model usage data found.");
-  } else {
+    const total = allItems.reduce((sum, item) => sum + item.tokens, 0);
+    if (allItems.length === 0 || total <= 0) {
+      dv.paragraph("No model usage data found.");
+      return;
+    }
     const colorOfSource = (src, idx) => {
       const tone = SOURCE_COLORS[src];
       return tone ? (dark ? tone.dark : tone.light) : palette[idx % palette.length];
@@ -1368,7 +1863,9 @@ try {
     });
 
     setMode(activeMode);
-  }
+  };
+
+  mountMachineView(bundle, snapshotPath, renderTopModels);
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1389,8 +1886,94 @@ function inferHomePath() {
 
 const homePath = (configuredHomePath || inferHomePath()).replace(/\\/g, "/").replace(/\/+$/, "");
 
-function tokenTotal(usage = {}) {
-  return usage.total || ((usage.input ?? 0) + (usage.cached_input ?? 0) + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0));
+function isLegacyCodexEvent(event = {}) {
+  return String(event.source ?? "").toLowerCase() === "codex"
+    && Boolean(event.session_id)
+    && event.event_id === event.session_id;
+}
+
+function tokenTotal(usage = {}, event = null) {
+  if (usage.total) return usage.total;
+  const cached = usage.cached_input ?? 0;
+  const rawInput = usage.input ?? 0;
+  const uncachedInput = event && isLegacyCodexEvent(event) ? Math.max(0, rawInput - cached) : rawInput;
+  return uncachedInput + cached + (usage.cache_creation_input ?? 0) + (usage.output ?? 0) + (usage.reasoning_output ?? 0);
+}
+
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
+}
+
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
 }
 
 function displayPath(value) {
@@ -1473,40 +2056,43 @@ function sparklineSvg(values, color, gradId) {
 }
 
 try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
+  const bundle = await loadSnapshotBundle(snapshotPath);
   const dark = document.body.classList.contains("theme-dark");
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
   const palette = dark
     ? ["#58a6ff", "#c084fc", "#56d364", "#f2cc60", "#39c5cf", "#ff7b72"]
     : ["#2563eb", "#9333ea", "#16a34a", "#d97706", "#0891b2", "#e11d48"];
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const recent14Keys = [];
-  for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
+  const renderTopProjects = (selectedMachine) => {
+    dv.container.innerHTML = "";
+    const data = selectBundleData(bundle, selectedMachine);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const recent14Keys = [];
+    for (let i = 13; i >= 0; i--) recent14Keys.push(localDateString(addDays(today, -i)));
 
-  const projectMap = new Map();
-  for (const event of data.usage_events ?? []) {
-    const path = displayPath(event.project);
-    if (!path || path.includes("unknown")) continue;
-    const t = tokenTotal(event.usage);
-    const entry = projectMap.get(path) ?? { path, tokens: 0, days: new Set(), sessions: new Set(), byDay: new Map() };
-    entry.tokens += t;
-    if (event.date && event.date !== "unknown") {
-      entry.days.add(event.date);
-      entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+    const projectMap = new Map();
+    for (const event of data.usage_events ?? []) {
+      const path = displayPath(event.project);
+      if (!path || path.includes("unknown")) continue;
+      const t = tokenTotal(event.usage, event);
+      const entry = projectMap.get(path) ?? { path, tokens: 0, days: new Set(), sessions: new Set(), byDay: new Map() };
+      entry.tokens += t;
+      if (event.date && event.date !== "unknown") {
+        entry.days.add(event.date);
+        entry.byDay.set(event.date, (entry.byDay.get(event.date) ?? 0) + t);
+      }
+      if (event.session_id) entry.sessions.add(`${event.source}:${event.session_id}`);
+      projectMap.set(path, entry);
     }
-    if (event.session_id) entry.sessions.add(`${event.source}:${event.session_id}`);
-    projectMap.set(path, entry);
-  }
 
-  const ranked = [...projectMap.values()].filter((p) => p.tokens > 0).sort((a, b) => b.tokens - a.tokens);
-  const total = ranked.reduce((sum, p) => sum + p.tokens, 0);
+    const ranked = [...projectMap.values()].filter((p) => p.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+    const total = ranked.reduce((sum, p) => sum + p.tokens, 0);
 
-  if (ranked.length === 0 || total <= 0) {
-    dv.paragraph("No project usage data found.");
-  } else {
+    if (ranked.length === 0 || total <= 0) {
+      dv.paragraph("No project usage data found.");
+      return;
+    }
     const wrap = appendElement(dv.container, "div", "", {
       attrs: { role: "group", "aria-label": "Top projects sparkline cards" },
       style: { display: "flex", flexDirection: "column", gap: "0.65rem", margin: "0.5rem 0 1.5rem" },
@@ -1618,7 +2204,9 @@ try {
         }
       );
     }
-  }
+  };
+
+  mountMachineView(bundle, snapshotPath, renderTopProjects);
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
@@ -1653,35 +2241,77 @@ const SOURCE_COLORS = {
   antigravity: { dark: "#c084fc", light: "#9333ea" },
 };
 
+async function loadSnapshotBundle(basePath) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  if (g.__tkcHelpers?.loadSnapshotBundle) return g.__tkcHelpers.loadSnapshotBundle(basePath);
+  const raw = await app.vault.adapter.read(basePath);
+  const parsed = JSON.parse(raw);
+  const machineData = {
+    sessions: parsed.sessions ?? [],
+    usage_events: parsed.usage_events ?? [],
+    tool_events: parsed.tool_events ?? [],
+  };
+  return { merged: machineData, byMachine: new Map([["Local", machineData]]), machines: ["Local"], shardCount: 0, fileCount: 1 };
+}
+
+function selectBundleData(bundle, selected) {
+  return selected === "all" ? bundle.merged : (bundle.byMachine.get(selected) ?? bundle.merged);
+}
+
+function mountMachineView(bundle, basePath, renderFn) {
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const current = () => {
+    const selected = g.__tkcSelectedMachines?.[basePath] ?? "all";
+    return selected !== "all" && bundle.byMachine.has(selected) ? selected : "all";
+  };
+  if (dv.container.__tkcMachineListener && typeof g.removeEventListener === "function") {
+    g.removeEventListener("tkc-machine-change", dv.container.__tkcMachineListener);
+  }
+  const listener = (ev) => {
+    if (dv.container.isConnected === false) {
+      if (typeof g.removeEventListener === "function") g.removeEventListener("tkc-machine-change", listener);
+      return;
+    }
+    if (ev?.detail?.snapshotPath === basePath) renderFn(current());
+  };
+  dv.container.__tkcMachineListener = listener;
+  if (typeof g.addEventListener === "function") g.addEventListener("tkc-machine-change", listener);
+  renderFn(current());
+}
+
 try {
-  const raw = await app.vault.adapter.read(snapshotPath);
-  const data = JSON.parse(raw);
+  const bundle = await loadSnapshotBundle(snapshotPath);
   const dark = document.body.classList.contains("theme-dark");
   const borderColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
   const emptyDot = dark ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.14)";
   const hoverBg = dark ? "rgba(255, 255, 255, 0.04)" : "rgba(15, 23, 42, 0.035)";
 
-  const toolMap = new Map();
-  const agentTotals = new Map();
+  const renderTopTools = (selectedMachine) => {
+    dv.container.innerHTML = "";
+    const data = selectBundleData(bundle, selectedMachine);
+    const toolMap = new Map();
+    const agentTotals = new Map();
 
-  for (const event of data.tool_events ?? []) {
-    const src = String(event.source ?? "").trim().toLowerCase();
-    const tool = String(event.tool ?? "").trim();
-    if (!src || !tool || tool === "unknown") continue;
-    agentTotals.set(src, (agentTotals.get(src) ?? 0) + 1);
-    const entry = toolMap.get(tool) ?? { tool, total: 0, byAgent: new Map() };
-    entry.total += 1;
-    entry.byAgent.set(src, (entry.byAgent.get(src) ?? 0) + 1);
-    toolMap.set(tool, entry);
-  }
+    for (const event of data.tool_events ?? []) {
+      const src = String(event.source ?? "").trim().toLowerCase();
+      const tool = String(event.tool ?? "").trim();
+      if (!src || !tool || tool === "unknown") continue;
+      agentTotals.set(src, (agentTotals.get(src) ?? 0) + 1);
+      const entry = toolMap.get(tool) ?? { tool, total: 0, byAgent: new Map() };
+      entry.total += 1;
+      entry.byAgent.set(src, (entry.byAgent.get(src) ?? 0) + 1);
+      toolMap.set(tool, entry);
+    }
 
-  const agents = [...agentTotals.entries()].sort((a, b) => b[1] - a[1]).map(([src]) => src);
-  const tools = [...toolMap.values()].sort((a, b) => b.total - a.total).slice(0, 10);
-  const totalCalls = [...toolMap.values()].reduce((sum, t) => sum + t.total, 0);
+    const agents = [...agentTotals.entries()].sort((a, b) => b[1] - a[1]).map(([src]) => src);
+    const tools = [...toolMap.values()].sort((a, b) => b.total - a.total).slice(0, 10);
+    const totalCalls = [...toolMap.values()].reduce((sum, t) => sum + t.total, 0);
 
-  if (tools.length === 0 || agents.length === 0) {
-    dv.paragraph("No tool call data found.");
-  } else {
+    if (tools.length === 0 || agents.length === 0) {
+      dv.paragraph("No tool call data found.");
+      return;
+    }
+
     let maxCell = 1;
     for (const t of tools) {
       for (const a of agents) {
@@ -1825,7 +2455,9 @@ try {
       row.addEventListener("mouseenter", () => { row.style.background = hoverBg; });
       row.addEventListener("mouseleave", () => { row.style.background = "transparent"; });
     });
-  }
+  };
+
+  mountMachineView(bundle, snapshotPath, renderTopTools);
 } catch (error) {
   dv.paragraph(`Could not read ${snapshotPath}: ${error.message}`);
 }
